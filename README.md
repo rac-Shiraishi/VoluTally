@@ -1,8 +1,8 @@
 # VoluTally
 
-[日本語](#日本語) · [English](#english)
+[日本語](#volutally-について) · [English](#about-volutally)
 
-## 日本語
+## VoluTally について
 
 VoluTally は、CPU 使用率、再利用可能なメモリ、ストレージの空き容量を確認できる macOS メニューバーアプリです。デスクトップのグラフには最長7日間の履歴を表示します。接続されたローカルの外部ボリュームを最大4つ追跡し、接続されていない期間はグラフに空白を表示します。
 
@@ -84,7 +84,7 @@ open "$destination"
 
 [MIT ライセンス](LICENSE)で公開しています。
 
-## English
+## About VoluTally
 
 VoluTally is a macOS menu bar app for keeping track of CPU usage, reclaimable memory, and free storage. Its desktop graph shows up to seven days of history. It can track up to four available local external volumes and shows gaps when a volume is missing.
 

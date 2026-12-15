@@ -135,8 +135,35 @@ private struct ExternalGraphSeries {
     var color: GraphColorChoice { .external(volume, slot: slot) }
 }
 
+private enum DesktopGraphSection: String, CaseIterable {
+    case cpu, memory, storage
+
+    static let hiddenPreferenceKey = "desktopHiddenGraphSections"
+
+    var title: String {
+        switch self {
+        case .cpu: return "CPU使用率"
+        case .memory: return "メモリ"
+        case .storage: return "ストレージ"
+        }
+    }
+
+    var height: CGFloat {
+        switch self {
+        case .cpu: return 110
+        case .memory: return 119
+        case .storage: return 139
+        }
+    }
+
+    static func size(for sections: [Self]) -> NSSize {
+        let footer: CGFloat = sections.contains(.storage) ? 0 : 21
+        return NSSize(width: 320, height: sections.reduce(footer) { $0 + $1.height })
+    }
+}
+
 private final class DesktopGraphView: NSView {
-    static let size = NSSize(width: 320, height: 368)
+    var sections = DesktopGraphSection.allCases
     private static let bytesPerGiB = 1_073_741_824.0
     private var samples: [UsageSample] = []
     private var external: [ExternalGraphSeries] = []
@@ -169,7 +196,7 @@ private final class DesktopGraphView: NSView {
 
     override func resetCursorRects() {
         super.resetCursorRects()
-        for (_, rect) in legendLayout + [(.cpu, cpuTitleFrame)] {
+        for (_, rect) in legendLayout + [(.cpu, cpuTitleFrame)] where !rect.isEmpty {
             addCursorRect(rect, cursor: .pointingHand)
         }
     }
@@ -180,21 +207,37 @@ private final class DesktopGraphView: NSView {
     }
 
     private var cpuTitleFrame: NSRect {
-        let title = "CPU使用率 · \(rangeTitle)"
+        guard sections.contains(.cpu) else { return .zero }
         let font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        return NSRect(x: 14, y: 345, width: ceil(title.size(withAttributes: [.font: font]).width) + 4, height: 15)
+        return NSRect(x: 14, y: top(of: .cpu) - 23,
+                      width: ceil(title(for: .cpu).size(withAttributes: [.font: font]).width) + 4, height: 15)
+    }
+
+    private func top(of section: DesktopGraphSection) -> CGFloat {
+        bounds.maxY - sections.prefix { $0 != section }.reduce(0) { $0 + $1.height }
+    }
+
+    private func title(for section: DesktopGraphSection) -> String {
+        let label = section == .storage ? "ストレージの空き容量 · GiB" : section.title
+        return section == sections.first ? "\(label) · \(rangeTitle)" : label
     }
 
     private var legendLayout: [(choice: GraphColorChoice, rect: NSRect)] {
-        legendFrames([.memory, .pressure], y: 142)
-            + legendFrames([.internalDisk] + external.map(\.color), y: 10)
+        var frames: [(GraphColorChoice, NSRect)] = []
+        if sections.contains(.memory) {
+            frames += legendFrames([.memory, .pressure], y: top(of: .memory) - 116)
+        }
+        if sections.contains(.storage) {
+            frames += legendFrames([.internalDisk] + external.map(\.color), y: 10)
+        }
+        return frames
     }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("CPU、メモリ、ストレージの履歴グラフ")
+        setAccessibilityLabel("履歴グラフ")
     }
 
     required init?(coder: NSCoder) {
@@ -208,23 +251,65 @@ private final class DesktopGraphView: NSView {
         let externalNames = external.map { $0.volume.name }.joined(separator: "、")
         let externalSummary = external.isEmpty ? "" : "。ストレージ右軸は外付けの\(externalNames)"
         window?.invalidateCursorRects(for: self)
-        setAccessibilityValue("\(rangeTitle)。CPU使用率。メモリ左軸は再利用可能率、右軸はメモリプレッシャー。ストレージ左軸はMacintosh\(externalSummary)。")
+        let descriptions = sections.map { section in
+            switch section {
+            case .cpu: return section.title
+            case .memory: return "メモリ左軸は再利用可能率、右軸はメモリプレッシャー"
+            case .storage: return "ストレージ左軸はMacintosh\(externalSummary)"
+            }
+        }
+        setAccessibilityValue(([rangeTitle] + descriptions).joined(separator: "。"))
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        let cpuChart = NSRect(x: 48, y: 273, width: bounds.width - 104, height: 62)
-        let memoryChart = NSRect(x: 48, y: 163, width: bounds.width - 104, height: 61)
-        let storageChart = NSRect(x: 48, y: 45, width: bounds.width - 104, height: 61)
+        for section in sections {
+            let top = top(of: section)
+            let chart = NSRect(x: 48, y: top - (section == .storage ? 94 : 95),
+                               width: bounds.width - 104, height: section == .cpu ? 62 : 61)
+            drawLabel(title(for: section), x: 14, y: top - (section == .cpu ? 23 : 24),
+                      width: bounds.width - 28, color: .white)
+            switch section {
+            case .cpu: drawCPU(chart: chart)
+            case .memory: drawMemory(chart: chart)
+            case .storage: drawStorage(chart: chart)
+            }
+            if section == sections.last {
+                drawTimes(chart: chart, y: section == .storage ? chart.minY - 17 : 8)
+            }
+        }
+        for (choice, rect) in legendLayout {
+            drawLabel(choice.legend, x: rect.minX, y: rect.minY, width: rect.width,
+                      color: choice.color(for: wallpaperTone), fontSize: 10)
+        }
+    }
+
+    private func drawCPU(chart: NSRect) {
         let cpu: GraphColorChoice = .cpu
+        let cpuAxis = AxisScale(lower: 0, upper: 100, step: 25)
+        drawAxis(cpuAxis, chart: chart, unit: "%", color: cpu.color(for: wallpaperTone), maxTicks: 5)
+        drawSeries(samples.map { $0.cpuUsageFraction.map { $0 * 100 } }, chart: chart, axis: cpuAxis, style: cpu)
+    }
+
+    private func drawMemory(chart: NSRect) {
         let memory: GraphColorChoice = .memory
         let pressure: GraphColorChoice = .pressure
-        let disk: GraphColorChoice = .internalDisk
         let memoryValues = samples.map { $0.memoryReclaimableFraction * 100 }
-        let diskValues = samples.map { Double($0.diskFreeBytes) / Self.bytesPerGiB }
         let memoryAxis = AxisScale.nice(values: memoryValues, minimumSpan: 10, bounds: 0...100)
+        drawAxis(memoryAxis, chart: chart, unit: "%", color: memory.color(for: wallpaperTone))
+        let pressureAxis = AxisScale(lower: 0, upper: 2, step: 1)
+        drawAxis(pressureAxis, chart: chart, unit: "", color: pressure.color(for: wallpaperTone), right: true,
+                 labels: [0: "正常", 1: "注意", 2: "逼迫"])
+        drawSeries(samples.map { $0.memoryPressure?.chartLevel }, chart: chart,
+                   axis: pressureAxis, style: pressure, stepped: true)
+        drawSeries(memoryValues.map(Optional.some), chart: chart, axis: memoryAxis, style: memory)
+    }
+
+    private func drawStorage(chart: NSRect) {
+        let disk: GraphColorChoice = .internalDisk
+        let diskValues = samples.map { Double($0.diskFreeBytes) / Self.bytesPerGiB }
         let centeredDiskAxis = AxisScale.nice(values: diskValues, minimumSpan: 40, bounds: 0...Int.max)
         let externalValues = external.map { series in
             samples.map { series.volume.freeBytes(in: $0).map { Double($0) / Self.bytesPerGiB } }
@@ -233,39 +318,19 @@ private final class DesktopGraphView: NSView {
         let separateAxes = !diskValues.isEmpty && externalValues.contains { $0.contains { $0 != nil } }
         let diskAxis = separateAxes ? centeredDiskAxis.addingHeadroom(above: true) : centeredDiskAxis
 
-        drawLabel("CPU使用率 · \(rangeTitle)", x: 14, y: cpuTitleFrame.minY, width: bounds.width - 28, color: .white)
-        let cpuAxis = AxisScale(lower: 0, upper: 100, step: 25)
-        drawAxis(cpuAxis, chart: cpuChart, unit: "%", color: cpu.color(for: wallpaperTone), maxTicks: 5)
-        drawSeries(samples.map { $0.cpuUsageFraction.map { $0 * 100 } }, chart: cpuChart, axis: cpuAxis, style: cpu)
-
-        drawLabel("メモリ", x: 14, y: 234, width: bounds.width - 28, color: .white)
-        drawAxis(memoryAxis, chart: memoryChart, unit: "%", color: memory.color(for: wallpaperTone))
-        let pressureAxis = AxisScale(lower: 0, upper: 2, step: 1)
-        drawAxis(pressureAxis, chart: memoryChart, unit: "", color: pressure.color(for: wallpaperTone), right: true,
-                 labels: [0: "正常", 1: "注意", 2: "逼迫"])
-        drawSeries(samples.map { $0.memoryPressure?.chartLevel }, chart: memoryChart,
-                   axis: pressureAxis, style: pressure, stepped: true)
-        drawSeries(memoryValues.map(Optional.some), chart: memoryChart, axis: memoryAxis, style: memory)
-
-        drawLabel("ストレージの空き容量 · GiB", x: 14, y: 115, width: bounds.width - 28, color: .white)
-        drawAxis(diskAxis, chart: storageChart, unit: "", color: disk.color(for: wallpaperTone))
-        drawSeries(diskValues.map(Optional.some), chart: storageChart, axis: diskAxis, style: disk,
+        drawAxis(diskAxis, chart: chart, unit: "", color: disk.color(for: wallpaperTone))
+        drawSeries(diskValues.map(Optional.some), chart: chart, axis: diskAxis, style: disk,
                    stabilizeSubpixelMovement: true)
         if !external.isEmpty {
             let valuesForScale = externalValues.flatMap { $0.compactMap { $0 } }
                 + external.map { Double($0.volume.freeBytes) / Self.bytesPerGiB }
             let centeredAxis = AxisScale.nice(values: valuesForScale, minimumSpan: 40, bounds: 0...Int.max)
             let axis = separateAxes ? centeredAxis.addingHeadroom(above: false) : centeredAxis
-            drawAxis(axis, chart: storageChart, unit: "", color: .white, right: true)
+            drawAxis(axis, chart: chart, unit: "", color: .white, right: true)
             for (index, series) in external.enumerated() {
-                drawSeries(externalValues[index], chart: storageChart, axis: axis,
+                drawSeries(externalValues[index], chart: chart, axis: axis,
                            style: series.color, markerOffset: series.slot)
             }
-        }
-        drawTimes(chart: storageChart)
-        for (choice, rect) in legendLayout {
-            drawLabel(choice.legend, x: rect.minX, y: rect.minY, width: rect.width,
-                      color: choice.color(for: wallpaperTone), fontSize: 10)
         }
     }
 
@@ -322,7 +387,7 @@ private final class DesktopGraphView: NSView {
         }
     }
 
-    private func drawTimes(chart: NSRect) {
+    private func drawTimes(chart: NSRect, y: CGFloat) {
         guard let first = samples.first?.timestamp, let last = samples.last?.timestamp else { return }
         let formatter = DateFormatter()
         formatter.dateFormat = "M/d H:mm"
@@ -330,7 +395,6 @@ private final class DesktopGraphView: NSView {
             .font: NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular),
             .foregroundColor: NSColor(calibratedWhite: 0.78, alpha: 1)
         ]
-        let y = chart.minY - 17
         formatter.string(from: first).draw(at: NSPoint(x: chart.minX, y: y), withAttributes: attributes)
         if last > first {
             let end = formatter.string(from: last)
@@ -532,6 +596,7 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     private var editingGraphColor: GraphColorChoice?
     private var allowsOtherWindowsFront = true
     private var graphRange = GraphRange.twoHours
+    private var visibleGraphSections = DesktopGraphSection.allCases
     private var trendDetector = DiskTrendDetector()
     private let diagnosticsQueue = DispatchQueue(label: "jp.ra.mac-storage-monitor.diagnostics", qos: .utility)
     private let broadDiagnosticsQueue = DispatchQueue(label: "jp.ra.mac-storage-monitor.broad-diagnostics", qos: .utility)
@@ -611,6 +676,11 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         let defaults = UserDefaults.standard
         if defaults.object(forKey: "allowsOtherWindowsFront") != nil {
             allowsOtherWindowsFront = defaults.bool(forKey: "allowsOtherWindowsFront")
+        }
+        let hidden = defaults.stringArray(forKey: DesktopGraphSection.hiddenPreferenceKey) ?? []
+        let sections = DesktopGraphSection.allCases.filter { !hidden.contains($0.rawValue) }
+        if !sections.isEmpty {
+            visibleGraphSections = sections
         }
         if let savedRange = GraphRange(rawValue: defaults.integer(forKey: "graphRangeHours")) {
             graphRange = savedRange
@@ -733,6 +803,7 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         menu.addItem(withTitle: "今すぐ更新", action: #selector(refreshNow(_:)), keyEquivalent: "r").target = self
         menu.addItem(withTitle: "容量変動・増減の内訳を表示", action: #selector(showDiskDropLog(_:)), keyEquivalent: "d").target = self
         menu.addItem(withTitle: "容量履歴ログを表示", action: #selector(showSampleLog(_:)), keyEquivalent: "h").target = self
+        addGraphVisibilityMenu(to: menu)
         let rangeItem = NSMenuItem(title: "グラフの表示期間", action: nil, keyEquivalent: "")
         let rangeMenu = NSMenu()
         for range in GraphRange.allCases {
@@ -853,6 +924,50 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
             sender.state = .on
         }
         updateDesktopGraph()
+    }
+
+    private func addGraphVisibilityMenu(to menu: NSMenu) {
+        let item = NSMenuItem(title: "表示するグラフ", action: nil, keyEquivalent: "")
+        let submenu = NSMenu()
+        submenu.autoenablesItems = false
+        for section in DesktopGraphSection.allCases {
+            let row = submenu.addItem(withTitle: section.title, action: #selector(toggleGraphSection(_:)), keyEquivalent: "")
+            row.target = self
+            row.representedObject = section.rawValue
+            let visible = visibleGraphSections.contains(section)
+            row.state = visible ? .on : .off
+            row.isEnabled = !visible || visibleGraphSections.count > 1
+        }
+        item.submenu = submenu
+        menu.addItem(item)
+    }
+
+    @objc private func toggleGraphSection(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String,
+              let section = DesktopGraphSection(rawValue: key),
+              let panel = desktopPanel, let graph = desktopGraph else { return }
+        var visible = Set(visibleGraphSections)
+        if visible.contains(section) {
+            guard visible.count > 1 else { return }
+            visible.remove(section)
+        } else {
+            visible.insert(section)
+        }
+        visibleGraphSections = DesktopGraphSection.allCases.filter { visible.contains($0) }
+        let hidden = DesktopGraphSection.allCases.filter { !visible.contains($0) }.map(\.rawValue)
+        UserDefaults.standard.set(hidden, forKey: DesktopGraphSection.hiddenPreferenceKey)
+
+        graph.sections = visibleGraphSections
+        let height = DesktopGraphSection.size(for: visibleGraphSections).height
+        var frame = panel.frame
+        frame.origin.y = frame.maxY - height
+        if let visibleFrame = panel.screen?.visibleFrame {
+            frame.origin.y = max(visibleFrame.minY, min(frame.origin.y, visibleFrame.maxY - height))
+        }
+        frame.size.height = height
+        panel.setFrame(frame, display: true)
+        updateDesktopGraph()
+        refreshWallpaperPalette()
     }
 
     private func addGraphColorMenu(to menu: NSMenu) {
@@ -1113,7 +1228,7 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func createDesktopWidget() {
-        let size = DesktopGraphView.size
+        let size = DesktopGraphSection.size(for: visibleGraphSections)
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(origin: .zero, size: NSSize(width: 1_440, height: 900))
         let origin = NSPoint(x: visibleFrame.maxX - size.width - 24, y: visibleFrame.minY + 42)
         let panel = NSPanel(
@@ -1148,6 +1263,7 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         material.layer?.cornerRadius = 16
         material.layer?.masksToBounds = true
         let graph = DesktopGraphView(frame: material.bounds)
+        graph.sections = visibleGraphSections
         graph.autoresizingMask = [.width, .height]
         graph.menuForSeries = { [weak self] choice in self?.graphStyleMenu(for: choice) }
         content.addSubview(material)

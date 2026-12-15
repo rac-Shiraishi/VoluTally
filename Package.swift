@@ -3,7 +3,7 @@ import Foundation
 import PackageDescription
 
 let packageDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-let excludedPaths = ["README.md", "LICENSE", "install.sh", "uninstall.sh", "Tests", "Assets",
+let excludedPaths = ["README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md", "install.sh", "uninstall.sh", "Tests", "Assets",
                      "StorageDiagnosticsRunner.swift", "docs", "release", "install-state.zsh", "LocalDiagnosticConfiguration.swift"]
     .filter { FileManager.default.fileExists(atPath: packageDirectory.appendingPathComponent($0).path) }
 

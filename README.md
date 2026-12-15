@@ -5,7 +5,7 @@ VoluTally is a macOS menu bar app for keeping track of CPU usage, reclaimable me
 ## Verified environment
 
 - Apple silicon (arm64), macOS 27.2.1 (26B131).
-- SwiftPM test suite passed all 78 tests on this host. The source-built app bundle passed strict local signature verification and launched to the menu bar on the same Mac.
+- SwiftPM test suite passed on this host. The source-built app bundle passed strict local signature verification and launched to the menu bar on the same Mac.
 - The macOS 13 deployment target is a build setting. The arm64 environment above is the runtime configuration covered by this verification.
 
 ## Build and run
@@ -65,6 +65,10 @@ The helper measures known local development caches and user-owned locations. Som
 ## Local data
 
 History is stored in `~/Library/Logs/MacStorageMonitor`. Capacity samples are retained for up to 30 days, detailed and additional diagnostic snapshots for 7 days, and hourly snapshots and capacity-change events for up to 90 days. Storage pressure can shorten the retained history. Recognized logs use owner-only file permissions. The app’s **共有用にコピー** (Copy for sharing) button exports a summary that omits local paths, process identifiers, and volume names and identifiers.
+
+## Feedback
+
+See [Contributing](CONTRIBUTING.md) for bug reports and [Security](SECURITY.md) for vulnerability reports.
 
 ## License
 

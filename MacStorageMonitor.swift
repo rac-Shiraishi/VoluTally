@@ -517,7 +517,7 @@ private final class LogWindowController: NSWindowController {
     }
 }
 
-private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDelegate {
+private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let refreshQueue = DispatchQueue(label: "jp.ra.mac-storage-monitor", qos: .utility)
     private var timer: Timer?
@@ -525,15 +525,12 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     private var previousCPUTicks: CPUTicks?
     private var latestStorageSnapshot: StorageSnapshot?
     private static let storageMenuLimit = 10
-    private var lastCacheScan: Date?
     private var history: [UsageSample] = []
     private var externalSeries: [ExternalGraphSeries] = []
     private var hiddenExternalKeys = Set<String>()
     private var editingGraphColor: GraphColorChoice?
-    private var previousDiskFreeBytes: Int64?
     private var allowsOtherWindowsFront = true
     private var graphRange = GraphRange.twoHours
-    private var diskDropTracker = DiskDropTracker()
     private var trendDetector = DiskTrendDetector()
     private let diagnosticsQueue = DispatchQueue(label: "jp.ra.mac-storage-monitor.diagnostics", qos: .utility)
     private let broadDiagnosticsQueue = DispatchQueue(label: "jp.ra.mac-storage-monitor.broad-diagnostics", qos: .utility)
@@ -562,8 +559,12 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         restorePreferences()
-        configureMenu()
         createDesktopWidget()
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        menuNeedsUpdate(menu)
+        statusItem.menu = menu
         refreshQueue.async { [weak self] in
             guard let self else { return }
             self.maintainLogs(force: true)
@@ -580,17 +581,8 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
-    private func configureMenu() {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        statusItem.menu = menu
-    }
-
     @objc private func refreshNow(_ sender: Any?) {
-        refreshQueue.async { [weak self] in
-            self?.lastCacheScan = nil
-            DispatchQueue.main.async { self?.refresh() }
-        }
+        refresh()
     }
 
     @objc private func openStorageSettings(_ sender: Any?) {
@@ -697,8 +689,11 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
             "メモリ: 再利用可能目安 \(format(bytes: Int64($0.reclaimable))) / \(format(bytes: Int64($0.total)))"
         } ?? "メモリ: 容量を取得できませんでした")
 
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        let externalVolumes = externalSeries.map(\.volume)
         if externalVolumes.count > 1 {
             let selection = NSMenuItem(title: "外付けグラフの表示対象", action: nil, keyEquivalent: "")
             let volumeMenu = NSMenu()
@@ -743,7 +738,6 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         menu.addItem(.separator())
         menu.addItem(withTitle: versionDescription(), action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "終了", action: #selector(quit(_:)), keyEquivalent: "q").target = self
-        statusItem.menu = menu
     }
 
     private func orderedStorageMeasurements(in snapshot: StorageSnapshot) -> [StorageMeasurement] {
@@ -946,16 +940,13 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         allowsOtherWindowsFront.toggle()
         desktopPanel?.level = allowsOtherWindowsFront ? .normal : .floating
         UserDefaults.standard.set(allowsOtherWindowsFront, forKey: "allowsOtherWindowsFront")
-        configureMenu()
-        refresh()
     }
 
     @objc private func selectGraphRange(_ sender: NSMenuItem) {
         guard let range = GraphRange(rawValue: sender.tag) else { return }
         graphRange = range
         UserDefaults.standard.set(range.rawValue, forKey: "graphRangeHours")
-        configureMenu()
-        refresh()
+        updateDesktopGraph()
     }
 
     @objc private func showSampleLog(_ sender: Any?) {
@@ -1007,16 +998,6 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         } catch {
             reportLogIssue(.retention, error: error)
         }
-    }
-
-    private func diskDropLogURL() -> URL {
-        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MacStorageMonitor/disk-drop-episodes.json")
-        return url
-    }
-
-    private func legacyDiskDropLogURL() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/MacStorageMonitor/disk-drop-events.log")
     }
 
     private func sampleLogURL() -> URL {
@@ -1081,44 +1062,6 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
                 cpuUsageFraction: cpu.flatMap { (0...1).contains($0) ? $0 : nil }
             )
         }
-    }
-
-    private func loadDiskDropEpisodes() -> [DiskDropEpisode] {
-        if let data = try? Data(contentsOf: diskDropLogURL()) {
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            if let episodes = try? decoder.decode([DiskDropEpisode].self, from: data) {
-                return episodes
-            }
-        }
-        let legacy = (try? String(contentsOf: legacyDiskDropLogURL(), encoding: .utf8)) ?? ""
-        return Array(parseLegacyDiskDropEpisodes(legacy).suffix(200))
-    }
-
-    private func formattedLegacyDiskDropEpisodes() -> String {
-        let episodes = loadDiskDropEpisodes().sorted { $0.startedAt > $1.startedAt }
-        guard !episodes.isEmpty else {
-            return "記録はまだありません。空き容量が30秒で2 GiB以上減少した場合、連続する減少を1つのイベントにまとめて記録します。"
-        }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "ja_JP")
-        formatter.dateFormat = "yyyy/MM/dd HH:mm:ss"
-        return episodes.map { episode in
-            var lines = [
-                "● \(formatter.string(from: episode.startedAt))",
-                "  終了: \(formatter.string(from: episode.endedAt))",
-                "  減少量: \(format(bytes: episode.droppedBytes))",
-                "  空き容量: \(format(bytes: episode.freeBeforeBytes)) → \(format(bytes: episode.freeAfterBytes))",
-                "  継続時間: \(Int(episode.duration))秒（\(episode.sampleCount)回の観測）"
-            ]
-            if episode.cacheDeltas.isEmpty {
-                lines.append("  既知キャッシュ: 明確な増加なし")
-            } else {
-                lines.append("  増加した既知キャッシュ:")
-                lines.append(contentsOf: episode.cacheDeltas.map { "    \($0.name): +\(format(bytes: $0.bytes))" })
-            }
-            return lines.joined(separator: "\n")
-        }.joined(separator: "\n\n")
     }
 
     private func readDiskUsage() -> DiskUsage? {
@@ -1381,16 +1324,21 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
                      "期限は起動時と毎時、容量は書込み時に確認。古い監視記録だけを削減します。\n"]
         var sharedText = "共有用容量診断: 記録を取得できませんでした。"
         do {
-            // Serialize the read set with maintenance and both writer queues.
-            RetainedLogs.lock.lock()
-            defer { RetainedLogs.lock.unlock() }
-            let events = try retainedLogs.load(DiskTrendEvent.self, from: trendLogURL())
-            let snapshots = try retainedLogs.load(StorageSnapshot.self, from: snapshotLogURL())
-            let hourly = try retainedLogs.load(StorageSnapshot.self, from: hourlySnapshotLogURL())
+            // Hold the lock only while reading a consistent set of logs.
+            let (events, snapshots, hourly, broadResult) = try {
+                RetainedLogs.lock.lock()
+                defer { RetainedLogs.lock.unlock() }
+                return (
+                    try retainedLogs.load(DiskTrendEvent.self, from: trendLogURL()),
+                    try retainedLogs.load(StorageSnapshot.self, from: snapshotLogURL()),
+                    try retainedLogs.load(StorageSnapshot.self, from: hourlySnapshotLogURL()),
+                    Result { try retainedLogs.load(StorageSnapshot.self, from: broadSnapshotLogURL()) }
+                )
+            }()
             lines.append(StorageComparison.report(detailed: snapshots, hourly: hourly, events: events))
-            let broad = try retainedLogs.load(StorageSnapshot.self, from: broadSnapshotLogURL())
+            let broad = try broadResult.get()
             lines.append("\n追加の大容量ユーザー領域（割当容量のみ・領域間合計なし）")
-            lines.append(StorageComparison.report(detailed: broad, hourly: [], events: []))
+            lines.append(StorageComparison.report(detailed: broad, hourly: [], events: [], allocatedOnly: true))
             sharedText = StorageComparison.sharedSummary(detailed: snapshots, hourly: hourly, broad: broad, events: events)
         } catch {
             lines.append("ログ読取り失敗: \(error.localizedDescription)。")

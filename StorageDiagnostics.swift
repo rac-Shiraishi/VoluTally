@@ -53,72 +53,20 @@ enum StorageDiagnostics {
                             swapUsedBytes: nil, measurements: [], discoveryNotes: [reason])
         }
 
-        let process = Process()
-        let output = Pipe()
-        let reader = output.fileHandleForReading
-        defer { try? reader.close() }
-        let fd = reader.fileDescriptor
-        guard fcntl(fd, F_SETFL, O_NONBLOCK) == 0 else {
-            return incomplete("storage diagnostics helper pipe setup failed")
-        }
-        process.executableURL = executable
-        process.arguments = [String(freeBytes)]
-        process.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() }
-        catch { return incomplete("storage diagnostics helper unavailable: \(error.localizedDescription)") }
-        try? output.fileHandleForWriting.close()
-        defer {
-            if process.isRunning {
-                process.terminate()
-                let grace = ProcessInfo.processInfo.systemUptime + 0.5
-                while process.isRunning && ProcessInfo.processInfo.systemUptime < grace {
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
-                // Process reaps the child asynchronously, including after SIGKILL.
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+        switch runDiagnosticCommand(executable.path, arguments: [String(freeBytes)],
+                                    timeout: timeout, limit: outputLimit) {
+        case .success(let data):
+            guard let snapshot = try? JSONDecoder().decode(StorageSnapshot.self, from: data) else {
+                return incomplete("storage diagnostics helper returned no valid snapshot")
             }
+            return snapshot
+        case .failure(.timeout):
+            return incomplete("storage diagnostics helper hard timeout; no partial measurements promoted")
+        case .failure(.outputLimit):
+            return incomplete("storage diagnostics helper output limit reached; no partial measurements promoted")
+        case .failure(let reason):
+            return incomplete("storage diagnostics helper: " + reason.rawValue)
         }
-
-        let deadline = ProcessInfo.processInfo.systemUptime + timeout
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
-        var eof = false
-        while !eof || process.isRunning {
-            let remaining = deadline - ProcessInfo.processInfo.systemUptime
-            guard remaining > 0 else {
-                return incomplete("storage diagnostics helper hard timeout; no partial measurements promoted")
-            }
-            if eof {
-                // A helper may close stdout while still doing work.
-                Thread.sleep(forTimeInterval: min(remaining, 0.02))
-                continue
-            }
-
-            var readiness = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&readiness, 1, Int32((min(remaining, 0.02) * 1_000).rounded(.up)))
-            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
-            guard ready > 0 else { return incomplete("storage diagnostics helper pipe read failed") }
-
-            let count = read(fd, &buffer, buffer.count)
-            if count > 0 {
-                guard count <= outputLimit - data.count else {
-                    return incomplete("storage diagnostics helper output limit reached; no partial measurements promoted")
-                }
-                data.append(contentsOf: buffer.prefix(count))
-            } else if count == 0 {
-                eof = true
-            } else if errno != EAGAIN && errno != EINTR {
-                return incomplete("storage diagnostics helper pipe read failed")
-            }
-        }
-
-        guard process.terminationStatus == 0,
-              let snapshot = try? JSONDecoder().decode(StorageSnapshot.self, from: data) else {
-            return incomplete("storage diagnostics helper returned no valid snapshot")
-        }
-        return snapshot
     }
 
     struct Root {
@@ -126,6 +74,7 @@ enum StorageDiagnostics {
         var path: String
         var owner: String
         var excluded: Set<String> = []
+        var excludedChildPrefixes: [String] = []
     }
     private struct Identity: Hashable { let device: Int32; let inode: UInt64 }
 
@@ -137,15 +86,12 @@ enum StorageDiagnostics {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var roots = [Root(name: "Simulator デバイス", path: home + "/Library/Developer/CoreSimulator/Devices", owner: "既存監視対象: Xcode"),
                      Root(name: "Xcode DerivedData", path: home + "/Library/Developer/Xcode/DerivedData", owner: "既存監視対象: Xcode"),
-                     Root(name: "ユーザーキャッシュ", path: home + "/Library/Caches", owner: "既存監視対象: ユーザー"),
-                     Root(name: "ユーザーキャッシュ", path: home + "/.cache", owner: "既存監視対象: ユーザー"),
+                     Root(name: "ユーザーキャッシュ", path: home + "/Library/Caches", owner: "既存監視対象: ユーザー",
+                          excludedChildPrefixes: ["com.apple.music", "com.apple.itunes"]),
+                     Root(name: "ユーザーツールキャッシュ", path: home + "/.cache", owner: "既存監視対象: ユーザー"),
                      Root(name: "npm キャッシュ", path: home + "/.npm", owner: "既存監視対象: npm")]
         var notes = ["稼働中の非原子的なmetadata標本です。走査中の変更・削除で差が出る場合があります。上限はsoft deadlineでありOS I/O停止の厳密な時間保証はありません。", "割当容量は st_blocks × 512。hardlink は全対象共通の device/inode で一度だけ計上。APFS clone・snapshot の排他的物理容量や削除回収量ではありません。", "対象外領域は未調査。登録のない tmp・隔離・作業領域の自動推測や全 host 探索は行いません。"]
-        #if LOCAL_DIAGNOSTIC_CONFIGURATION
-        let local = LocalDiagnosticConfiguration.repositoryRoots()
-        roots.append(contentsOf: local.roots)
-        notes.append(contentsOf: local.notes)
-        #endif
+        notes.append("Music・iTunesのキャッシュは容量診断の対象外です。")
         let configured = configuredRoots(home: home)
         roots.append(contentsOf: configured.roots)
         notes.append(contentsOf: configured.notes)
@@ -269,6 +215,10 @@ enum StorageDiagnostics {
                         $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
                     }
                     if name == "." || name == ".." { continue }
+                    if frame.path == roots[index].path, !roots[index].excludedChildPrefixes.isEmpty {
+                        let lowercaseName = name.lowercased()
+                        if roots[index].excludedChildPrefixes.contains(where: lowercaseName.hasPrefix) { continue }
+                    }
                     path = frame.path + "/" + name
                     parentFD = dirfd(frame.directory)
                 }
@@ -435,6 +385,7 @@ enum StorageDiagnostics {
         _ executable: String, arguments: [String], timeout: TimeInterval, limit: Int,
         environment: [String: String] = [:]
     ) -> Result<Data, DiagnosticCommandFailure> {
+        guard limit >= 0 else { return .failure(.outputLimit) }
         let process = Process()
         let output = Pipe()
         let reader = output.fileHandleForReading
@@ -461,23 +412,31 @@ enum StorageDiagnostics {
 
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 8192)
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         var ended = false
         while !ended || process.isRunning {
-            guard ProcessInfo.processInfo.systemUptime < deadline else { return .failure(.timeout) }
-            if !ended {
-                let count = read(fd, &buffer, min(buffer.count, limit - data.count + 1))
-                if count > 0 {
-                    guard count <= limit - data.count else { return .failure(.outputLimit) }
-                    data.append(contentsOf: buffer.prefix(count))
-                    continue
-                }
-                if count == 0 { ended = true }
-                else if errno != EAGAIN && errno != EINTR { return .failure(.pipe) }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            guard remaining > 0 else { return .failure(.timeout) }
+            if ended {
+                Thread.sleep(forTimeInterval: min(remaining, 0.02))
+                continue
             }
-            if !ended || process.isRunning { Thread.sleep(forTimeInterval: 0.005) }
+
+            var readiness = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&readiness, 1, Int32((min(remaining, 0.02) * 1_000).rounded(.up)))
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+            guard ready > 0 else { return .failure(.pipe) }
+
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 {
+                guard count <= limit - data.count else { return .failure(.outputLimit) }
+                data.append(contentsOf: buffer.prefix(count))
+            } else if count == 0 {
+                ended = true
+            } else if errno != EAGAIN && errno != EINTR {
+                return .failure(.pipe)
+            }
         }
         return process.terminationStatus == 0 ? .success(data) : .failure(.failed)
-
     }
 }

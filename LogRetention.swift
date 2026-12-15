@@ -204,7 +204,16 @@ final class RetainedLogs {
         // Atomic replacement temporarily retains both old and new bytes.
         guard data.count <= byteLimit, total <= byteLimit - data.count else { throw Failure.capacity }
         try atomicWrite(data, url)
-        _ = try inventory()
+        // The write has committed. A status refresh failure must not cause a retry.
+        refreshInventoryAfterWrite()
+    }
+    private func refreshInventoryAfterWrite() {
+        do {
+            _ = try inventory()
+            current.lastError = nil
+        } catch {
+            current.lastError = String(describing: error)
+        }
     }
     private func histories() throws -> [String: [Record]] {
         var result: [String: [Record]] = [:]
@@ -249,11 +258,12 @@ final class RetainedLogs {
         return "\(a[.size]!)|\(a[.modificationDate]!)|\(a[.systemFileNumber]!)"
     }
     // Make room by removing the oldest known record globally; protected data counts toward admission.
-    private func admit(_ required: Int, excluding failedKeys: Set<String> = []) throws {
+    @discardableResult
+    private func admit(_ required: Int, excluding failedKeys: Set<String> = []) throws -> Set<String> {
         // Keep half the hard ceiling free for the largest possible atomic replacement.
         let committedLimit = byteLimit / 2
         guard required <= committedLimit else { throw Failure.capacity }
-        if try inventory() <= committedLimit - required { return }
+        if try inventory() <= committedLimit - required { return [] }
         var all = try histories()
         let protected = current.protectedFiles
         let original = all
@@ -276,9 +286,10 @@ final class RetainedLogs {
             do { try replace(data, at: root.appendingPathComponent(key)) }
             catch { if replacementError == nil { replacementError = error } }
         }
-        current.protectedFiles = protected
+        defer { current.protectedFiles = protected }
         if let replacementError { throw replacementError }
-        guard current.bytes <= committedLimit - required else { throw Failure.capacity }
+        guard try inventory() <= committedLimit - required else { throw Failure.capacity }
+        return Set(removed.keys)
     }
     func appendLine(_ line: String, to url: URL, now: Date = Date()) throws {
         try guarded {
@@ -312,9 +323,8 @@ final class RetainedLogs {
                 do { try handle.write(contentsOf: data) }
                 catch { try? handle.truncate(atOffset: 0); throw error }
             }
-            validatedLines[key] = try stamp(url)
-            current.lastError = nil
-            _ = try inventory()
+            validatedLines[key] = try? stamp(url)
+            refreshInventoryAfterWrite()
         }
     }
     func append<T: Codable>(_ values: [T], to url: URL, now: Date = Date()) throws {
@@ -325,16 +335,17 @@ final class RetainedLogs {
             _ = try maintain(now: now)
             let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
             let additions = try decode(encoder.encode(values), key: key, policy: policy)
-            var records = try decode(read(url), key: key, policy: policy) + additions
-            records.removeAll { $0.date < now.addingTimeInterval(-policy.days * 86400) }
-            var data = encode(records, policy: policy)
-            try admit(data.count)
-            // Admission may have evicted from this target: reload before merging.
-            records = try decode(read(url), key: key, policy: policy) + additions
-            records.removeAll { $0.date < now.addingTimeInterval(-policy.days * 86400) }
-            data = encode(records, policy: policy)
+            func mergedData() throws -> Data {
+                let cutoff = now.addingTimeInterval(-policy.days * 86400)
+                let records = try decode(read(url), key: key, policy: policy) + additions
+                return encode(records.filter { $0.date >= cutoff }, policy: policy)
+            }
+            var data = try mergedData()
+            let evicted = try admit(data.count)
+            if evicted.contains(key) {
+                data = try mergedData()
+            }
             try replace(data, at: url)
-            current.lastError = nil
         }
     }
     func load<T: Decodable>(_ type: T.Type, from url: URL) throws -> [T] {
@@ -360,8 +371,7 @@ final class RetainedLogs {
         return (["共有用容量履歴（各行は表示順）"] + rows).joined(separator: "\n")
     }
 
-    func readText(from url: URL) throws -> String { try readLines(from: url) }
-    func readLines(from url: URL) throws -> String {
+    func readText(from url: URL) throws -> String {
         try guarded { try validateRoot(); guard let text = String(data: try read(url), encoding: .utf8) else { throw Failure.corruptLog }; return text }
     }
 }

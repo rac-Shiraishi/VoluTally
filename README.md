@@ -24,10 +24,15 @@ The standalone executable provides basic monitoring and recent history. The diag
 From the source directory, build the app and its diagnostic helper into a new bundle at the path shown below. The ad hoc signature is for local use.
 
 ```sh
+(
+set -eu
+destination="$PWD/MacStorageMonitor.app"
+test ! -e "$destination" && test ! -L "$destination" || exit 1
 swift build -c release
 bin_dir="$(swift build -c release --show-bin-path)"
-app="$PWD/MacStorageMonitor.app"
-test ! -e "$app" || exit 1
+stage="$(mktemp -d "$PWD/.bundle.XXXXXXXX")"
+trap 'rm -rf -- "$stage"' EXIT
+app="$stage/MacStorageMonitor.app"
 mkdir -p "$app/Contents/MacOS"
 cp "$bin_dir/MacStorageMonitor" "$app/Contents/MacOS/"
 xcrun swiftc -target "$(uname -m)-apple-macos13.0" -O \
@@ -49,7 +54,10 @@ PLIST
 codesign --force --sign - "$app/Contents/MacOS/StorageDiagnosticsRunner"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
-open "$app"
+mv -n "$app" "$PWD/"
+test ! -e "$app" || exit 1
+open "$destination"
+)
 ```
 
 The helper measures known local development caches and user-owned locations. Some measurements depend on macOS permissions and available volumes. The app shows incomplete results with their status. The helper reports filesystem allocation. Snapshots and shared blocks can affect reclaimable free space.

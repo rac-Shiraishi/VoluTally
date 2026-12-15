@@ -1,9 +1,10 @@
+import Darwin
 import XCTest
 @testable import MacStorageMonitor
 
 final class StorageComparisonTests: XCTestCase {
     private func measurement(_ path: String, _ bytes: Int64, owner: String = "fixture", complete: Bool = true) -> StorageMeasurement {
-        StorageMeasurement(name: path, path: path, owner: owner, allocatedBytes: bytes, logicalBytes: bytes * 2, entries: Int(bytes), complete: complete)
+        StorageMeasurement(name: path, path: path, owner: owner, allocatedBytes: bytes, logicalBytes: bytes * 2, entries: Int(bytes), complete: complete, rootIdentity: StorageRootIdentity(stat()))
     }
     private func snapshot(_ time: Double, _ items: [StorageMeasurement], free: Int64 = 1000, swap: Int64? = 10) -> StorageSnapshot {
         StorageSnapshot(timestamp: Date(timeIntervalSince1970: time), finishedAt: Date(timeIntervalSince1970: time + 1), freeBytes: free, swapUsedBytes: swap, measurements: items, discoveryNotes: [])
@@ -18,6 +19,30 @@ final class StorageComparisonTests: XCTestCase {
         XCTAssertEqual(result.swapDeltaBytes, 10)
         XCTAssertEqual(result.unexplainedFreeDeltaBytes, -10)
     }
+    func testLegacyMeasurementsRemainReadableWithoutClaimingStableScope() {
+        var legacy = measurement("/a", 50)
+        legacy.rootIdentity = nil
+        var grown = legacy
+        grown.allocatedBytes = 75
+        let result = StorageComparison.compare(before: snapshot(0, [legacy]), after: snapshot(10, [grown]))
+        XCTAssertEqual(result.deltas.map(\.allocatedBytes), [25])
+        XCTAssertFalse(result.stableScope)
+        XCTAssertNil(result.unexplainedFreeDeltaBytes)
+    }
+
+    func testAdditionalDiagnosticReportsOnlyPerRootAllocation() {
+        let samples = [snapshot(0, [measurement("/a", 50)]), snapshot(10, [measurement("/a", 75)])]
+        let report = StorageComparison.report(detailed: samples, hourly: [], events: [],
+                                              now: Date(timeIntervalSince1970: 11), allocatedOnly: true)
+        XCTAssertTrue(report.contains("  /a: 割当 +0.00 GiB (+25 bytes)"))
+        XCTAssertFalse(report.contains("比較可能な全"))
+        XCTAssertFalse(report.contains(", 論理"))
+        XCTAssertFalse(report.contains("説明できない空き容量差"))
+        let summary = StorageComparison.sharedSummary(detailed: [], hourly: [], broad: samples, events: [])
+        XCTAssertTrue(summary.contains("割当 75"))
+        XCTAssertFalse(summary.contains("論理"))
+    }
+
     func testMissingIncompleteAndOwnerChangesNeverBecomeZero() {
         let result = StorageComparison.compare(before: snapshot(0, [measurement("/gone", 100), measurement("/owner", 30), measurement("/partial", 20)]),
                                                after: snapshot(10, [measurement("/new", 200), measurement("/owner", 40, owner: "other"), measurement("/partial", 50, complete: false)]))

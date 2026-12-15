@@ -45,27 +45,6 @@ final class DiskTrendTests: XCTestCase {
         XCTAssertTrue(events.contains { $0.rule == "30分で8 GiB" && $0.observationGapSeconds == 900 })
     }
 
-    func testBoundedLogRetainsRecentValuesAndPreservesCorruption() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("events.json")
-        try BoundedJSONLog.append([1, 2, 3, 4], to: url, maxCount: 2, maxBytes: 100)
-        XCTAssertEqual(try BoundedJSONLog.load(Int.self, from: url), [3, 4])
-        try Data("corrupt".utf8).write(to: url)
-        XCTAssertThrowsError(try BoundedJSONLog.append([5], to: url, maxCount: 2, maxBytes: 100))
-        XCTAssertEqual(try String(contentsOf: url), "corrupt")
-    }
-
-    func testBoundedLogAlsoEnforcesByteLimit() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("events.json")
-        try BoundedJSONLog.append(Array(repeating: String(repeating: "x", count: 40), count: 50),
-                                  to: url, maxCount: 100, maxBytes: 200)
-        XCTAssertLessThanOrEqual(try Data(contentsOf: url).count, 200)
-        XCTAssertFalse(try BoundedJSONLog.load(String.self, from: url).isEmpty)
-    }
-
     func testSlowFiveGiBPerDayIsDetectedBeforeFiftyGiBIsLost() {
         var detector = DiskTrendDetector()
         var events: [DiskTrendEvent] = []
@@ -83,28 +62,6 @@ final class DiskTrendTests: XCTestCase {
         _ = try detector.observePersisting(sample(360, 94)) { saved += $0 }
         XCTAssertEqual(saved.filter { $0.rule == "10分で5 GiB" }.count, 1)
     }
-
-    func testCorruptHistoryIsNotOverwrittenOnRotation() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("samples.jsonl")
-        let corrupt = Data(repeating: 0xFF, count: 100)
-        try corrupt.write(to: url)
-        XCTAssertThrowsError(try BoundedLineLog.append("{}\n", to: url, maxCount: 10, maxBytes: 80))
-        XCTAssertEqual(try Data(contentsOf: url), corrupt)
-    }
-
-    func testHistoryRotationKeepsNewestLinesWithinByteLimit() throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("samples.jsonl")
-        for n in 0..<20 { try BoundedLineLog.append("{\"n\":\(n)}\n", to: url, maxCount: 5, maxBytes: 55) }
-        let text = try String(contentsOf: url)
-        XCTAssertLessThanOrEqual(text.utf8.count, 55)
-        XCTAssertTrue(text.contains("{\"n\":19}"))
-    }
-
 
     func testRecoveryBeforeRestartRearmsAnotherDrop() {
         let rule = DiskTrendRule(name: "test", seconds: 600, thresholdBytes: 5 * gib)

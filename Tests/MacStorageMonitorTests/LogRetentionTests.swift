@@ -179,6 +179,24 @@ final class LogRetentionTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: url), before)
         }
     }
+    func testCommittedWriteDoesNotFailWhenStatusRefreshFails() throws {
+        try fixture { fixtureRoot in
+            let root = fixtureRoot.appendingPathComponent("logs")
+            let moved = fixtureRoot.appendingPathComponent("moved")
+            let url = root.appendingPathComponent("capacity-trend-events.json")
+            let store = RetainedLogs(root: root, atomicWrite: { data, url in
+                try data.write(to: url, options: .atomic)
+                try FileManager.default.moveItem(at: root, to: moved)
+                try FileManager.default.createSymbolicLink(at: root, withDestinationURL: moved)
+            })
+            try store.append([Entry(timestamp: now, value: "saved")], to: url, now: now)
+            XCTAssertNotNil(store.status.lastError)
+            try FileManager.default.removeItem(at: root)
+            try FileManager.default.moveItem(at: moved, to: root)
+            XCTAssertEqual(try store.load(Entry.self, from: url).map(\.value), ["saved"])
+        }
+    }
+
     func testCapacityEvictsOldestAcrossFilesAndReservesTransient() throws {
         try fixture { root in
             let older = root.appendingPathComponent("storage-hourly-snapshots.json")

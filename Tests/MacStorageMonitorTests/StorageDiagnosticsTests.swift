@@ -194,6 +194,21 @@ final class StorageDiagnosticsTests: XCTestCase {
             XCTAssertTrue(timed.allSatisfy { !$0.complete && $0.reason == "time budget reached" })
         }
     }
+    func testExcludedCachePrefixesAreSkippedBeforeInspectingChildren() throws {
+        try withDirectory { root in
+            let media = root + "/com.apple.MusicCache"
+            try FileManager.default.createDirectory(atPath: media, withIntermediateDirectories: false)
+            try Data(repeating: 0, count: 32_768).write(to: URL(fileURLWithPath: media + "/fixture"))
+            try Data([0]).write(to: URL(fileURLWithPath: root + "/ordinary"))
+            let target = StorageDiagnostics.Root(name: "cache", path: root, owner: "fixture",
+                                                 excludedChildPrefixes: ["com.apple.music", "com.apple.itunes"])
+            let measurement = try XCTUnwrap(StorageDiagnostics.measure(roots: [target]).first)
+            XCTAssertTrue(measurement.complete)
+            XCTAssertEqual(measurement.entries, 2)
+            XCTAssertLessThan(measurement.logicalBytes, 32_768)
+        }
+    }
+
     func testFamilyExclusionAndMissingPaths() throws {
         try withDirectory { root in
             let family = root + "/family"

@@ -97,6 +97,60 @@ final class LogRetentionTests: XCTestCase {
         XCTAssertFalse(copy.contains("2026-12-15"))
     }
 
+    func testCapacityReadbackKeepsLegacySeparateFromNewMountSeries() throws {
+        try fixture { root in
+            let url = root.appendingPathComponent("capacity-samples.jsonl")
+            let parser = ISO8601DateFormatter()
+            let stamp = parser.string(from: now)
+            let store = RetainedLogs(root: root)
+            let series = UUID()
+            let legacy = #"{"ts":"\#(stamp)","free_bytes":9,"reclaimable_memory_bytes":25,"external_volumes":[{"name":"Backup","id":"legacy","freeBytes":7,"seriesID":"\#(series)"}]}"#
+            let identified = (1...5).map {
+                ExternalVolumeUsage(name: "Backup", totalBytes: 100, freeBytes: Int64($0),
+                                    mountPath: "/SyntheticMounts/Synthetic", seriesID: $0 == 1 ? series : UUID())
+            }
+            let gap = ExternalVolumeUsage(name: "Backup", totalBytes: nil, freeBytes: nil, seriesID: series)
+            let currentOnly = ExternalVolumeUsage(name: "Backup", totalBytes: 100, freeBytes: 55)
+            let observations = ExternalVolumeUsage.Inventory(volumes: identified + [currentOnly], unresolvedMountPaths: [])
+            func append(_ volumes: [ExternalVolumeUsage], includeInternal: Bool = true) throws {
+                var fields: [String: Any] = [
+                    "capacity_version": 3, "ts": stamp, "cpu_usage_fraction": 0.25,
+                    "external_volumes": try JSONSerialization.jsonObject(with: JSONEncoder().encode(volumes))
+                ]
+                if includeInternal {
+                    fields["free_bytes"] = 10
+                    fields["reclaimable_memory_bytes"] = 50
+                }
+                let row = try JSONSerialization.data(withJSONObject: fields)
+                try store.appendLine(String(decoding: row, as: UTF8.self) + "\n", to: url, now: now)
+            }
+            try store.appendLine(legacy + "\n", to: url, now: now)
+            try append(observations.historyObservations)
+            try append([gap], includeInternal: false)
+            let restarted = RetainedLogs(root: root)
+            try restarted.maintain(now: now, force: true)
+            let text = try restarted.readText(from: url)
+            XCTAssertFalse(text.contains("Synthetic"))
+            let samples = try text.split(separator: "\n").map {
+                try XCTUnwrap(RetainedLogs.capacitySample(from: Data($0.utf8), dateParser: parser, physicalMemory: 100))
+            }
+            XCTAssertEqual(samples.count, 3)
+            XCTAssertEqual(samples[0].externalVolumes?.first?.id, "legacy")
+            XCTAssertEqual(samples[0].externalVolumes?.first?.freeBytes, 7)
+            XCTAssertNil(identified[0].freeBytes(in: samples[0]))
+            XCTAssertEqual(samples[1].externalVolumes?.compactMap(\.seriesID), identified.compactMap(\.seriesID))
+            XCTAssertEqual(identified[0].freeBytes(in: samples[1]), 1)
+            XCTAssertEqual(samples[2].externalVolumes?.first?.seriesID, series)
+            XCTAssertNil(identified[0].freeBytes(in: samples[2]))
+            XCTAssertNil(samples[2].diskFreeBytes)
+            XCTAssertNil(samples[2].memoryReclaimableFraction)
+            XCTAssertEqual(samples[2].cpuUsageFraction, 0.25)
+            XCTAssertEqual(samples[1].diskFreeBytes, 10)
+            XCTAssertEqual(samples[1].memoryReclaimableFraction, 0.5)
+            XCTAssertEqual(samples[1].cpuUsageFraction, 0.25)
+        }
+    }
+
     func testAgeBoundaryAndRestart() throws {
         try fixture { root in
             let url = root.appendingPathComponent("storage-snapshots.json")

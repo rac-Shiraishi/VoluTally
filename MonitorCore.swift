@@ -1,53 +1,334 @@
+import AppKit
 import Foundation
+import Darwin
 
 struct ExternalVolumeUsage: Codable, Equatable {
     static let monitorLimit = 4
-    let id: String?
+    // id is the legacy filesystem UUID. Only seriesID identifies a graph series.
+    var id: String? = nil
     let name: String
-    let totalBytes: Int64
-    let freeBytes: Int64
+    let totalBytes: Int64?
+    let freeBytes: Int64?
     var mountPath: String? = nil
+    var seriesID: UUID? = nil
+    var observedAt: Date? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, totalBytes, freeBytes
+        case id, name, totalBytes, freeBytes, seriesID
+    }
+
+    var displayName: String {
+        if let observedAt {
+            return "\(name) (\(observedAt.formatted(date: .abbreviated, time: .standard)), \(seriesID?.uuidString.prefix(8) ?? ""))"
+        }
+        if let mountPath { return name + " (" + URL(fileURLWithPath: mountPath).lastPathComponent + ")" }
+        return name
     }
 
     var selectionKey: String {
-        if let id { return "uuid:" + id }
+        if let seriesID { return seriesID.uuidString }
         return "mount:" + (mountPath ?? name)
     }
 
+    func observation(in sample: UsageSample) -> Self? {
+        guard let seriesID else { return nil }
+        return sample.externalVolumes?.first { $0.seriesID == seriesID }
+    }
+
     func freeBytes(in sample: UsageSample) -> Int64? {
-        guard let id else { return nil }
-        return sample.externalVolumes?.first { $0.id == id }?.freeBytes
+        observation(in: sample)?.freeBytes
     }
 
-    static func mounted() -> [Self] {
-        let keys: [URLResourceKey] = [
-            .volumeIsLocalKey, .volumeIsInternalKey, .volumeUUIDStringKey,
-            .volumeNameKey, .volumeTotalCapacityKey, .volumeAvailableCapacityKey
-        ]
-        let urls = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: keys, options: [.skipHiddenVolumes]
-        ) ?? []
-        let volumes: [Self] = urls.compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.volumeIsLocal == true, values.volumeIsInternal == false,
-                  let total = values.volumeTotalCapacity, total > 0,
-                  let free = values.volumeAvailableCapacity, free >= 0 else { return nil }
-            return Self(
-                id: values.volumeUUIDString,
-                name: values.volumeName ?? url.lastPathComponent,
-                totalBytes: Int64(total), freeBytes: Int64(free), mountPath: url.path
-            )
+    struct Inventory {
+        let volumes: [ExternalVolumeUsage]
+        let unresolvedMountPaths: Set<String>
+
+        var historyObservations: [ExternalVolumeUsage] {
+            volumes.filter { $0.seriesID != nil }
         }
-        return monitored(volumes)
     }
 
-    static func monitored(_ volumes: [Self]) -> [Self] {
+    static func graphCandidates(current: [Self], samples: [UsageSample]) -> [Self] {
+        var past: [Self] = []
+        var seen = Set<UUID>()
+        for sample in samples.reversed() {
+            for volume in sample.externalVolumes ?? [] {
+                guard volume.freeBytes != nil, let seriesID = volume.seriesID,
+                      seen.insert(seriesID).inserted else { continue }
+                past.append(Self(name: volume.name, totalBytes: nil, freeBytes: nil,
+                                   seriesID: seriesID, observedAt: sample.timestamp))
+            }
+        }
+        let active = distinct(current.filter { volume in
+            guard let seriesID = volume.seriesID else { return false }
+            return volume.freeBytes != nil || seen.contains(seriesID)
+        })
+        let activeIDs = Set(active.compactMap(\.seriesID))
+        return active + past.filter { volume in
+            volume.seriesID.map { !activeIDs.contains($0) } ?? false
+        }
+    }
+
+    static func graphVolumes(candidates: [Self], hidden: Set<String>, preferred: String? = nil) -> [Self] {
+        var visible = candidates.filter { !hidden.contains($0.selectionKey) }
+        if let preferred, let index = visible.firstIndex(where: { $0.selectionKey == preferred }), index >= monitorLimit {
+            let selected = visible.remove(at: index)
+            visible.insert(selected, at: monitorLimit - 1)
+        }
+        return Array(visible.prefix(monitorLimit))
+    }
+
+    static func distinct(_ volumes: [Self]) -> [Self] {
         let sorted = volumes.sorted { ($0.name, $0.selectionKey) < ($1.name, $1.selectionKey) }
         var seen = Set<String>()
-        return Array(sorted.filter { seen.insert($0.selectionKey).inserted }.prefix(monitorLimit))
+        return sorted.filter { seen.insert($0.selectionKey).inserted }
+    }
+}
+
+/// The sampling queue owns every lease and drains kernel events before reusing a descriptor.
+final class ExternalMountHistory {
+    struct Reading {
+        let name: String
+        let totalBytes: Int64?
+        let freeBytes: Int64?
+    }
+
+    struct Lease {
+        let read: () -> Reading?
+    }
+
+    enum OpenResult {
+        case monitored(Lease)
+        case currentOnly(Reading)
+        case excluded
+        case unavailable
+    }
+
+    private struct Session {
+        let lease: Lease
+        let id = UUID()
+        let startedAt = Date()
+    }
+
+    private var sessions: [String: Session] = [:]
+    private let paths: () -> [String]?
+    private let openMount: (String) -> OpenResult
+
+    init(paths: @escaping () -> [String]? = {
+        FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil, options: [.skipHiddenVolumes])
+            .map { $0.map(\.path) }
+    }, openMount: @escaping (String) -> OpenResult = MountRoot.openMount) {
+        self.paths = paths
+        self.openMount = openMount
+    }
+
+    func invalidate(path: String?) {
+        if let path { sessions.removeValue(forKey: path) }
+        else { sessions.removeAll() }
+    }
+
+    func handleMountNotification(_ notification: Notification) {
+        let path = (notification.userInfo?[NSWorkspace.volumeURLUserInfoKey] as? URL)?.path
+        if notification.name == NSWorkspace.didRenameVolumeNotification {
+            let oldPath = (notification.userInfo?[NSWorkspace.oldVolumeURLUserInfoKey] as? URL)?.path
+            // Observation revalidates continuity for same-path renames and incomplete notifications.
+            if let oldPath, let path, oldPath != path {
+                invalidate(path: oldPath)
+                invalidate(path: path)
+            }
+        } else {
+            invalidate(path: notification.name == NSWorkspace.didWakeNotification ? nil : path)
+        }
+    }
+
+    func observe() -> ExternalVolumeUsage.Inventory? {
+        guard let paths = paths() else {
+            invalidate(path: nil)
+            return nil
+        }
+        let listed = Set(paths)
+        sessions = sessions.filter { listed.contains($0.key) }
+        var volumes: [ExternalVolumeUsage] = []
+        var unresolved = Set<String>()
+        for path in listed.sorted() {
+            var session = sessions[path]
+            var reading = session?.lease.read()
+            if reading == nil {
+                sessions.removeValue(forKey: path)
+                session = nil
+                switch openMount(path) {
+                case .monitored(let lease):
+                    let next = Session(lease: lease)
+                    reading = next.lease.read()
+                    if reading != nil {
+                        sessions[path] = next
+                        session = next
+                    }
+                case .currentOnly(let current): reading = current
+                case .excluded: continue
+                case .unavailable: break
+                }
+            }
+            if let reading {
+                volumes.append(ExternalVolumeUsage(name: reading.name, totalBytes: reading.totalBytes,
+                                                   freeBytes: reading.freeBytes, mountPath: path,
+                                                   seriesID: session?.id, observedAt: session?.startedAt))
+            } else {
+                unresolved.insert(path)
+            }
+        }
+        return ExternalVolumeUsage.Inventory(volumes: ExternalVolumeUsage.distinct(volumes),
+                                             unresolvedMountPaths: unresolved)
+    }
+
+    struct RootIdentity: Equatable {
+        let device: dev_t
+        let inode: ino_t
+
+        init(device: dev_t, inode: ino_t) {
+            self.device = device
+            self.inode = inode
+        }
+
+        fileprivate init?(_ info: stat) {
+            guard info.st_mode & UInt16(S_IFMT) == UInt16(S_IFDIR) else { return nil }
+            self.init(device: info.st_dev, inode: info.st_ino)
+        }
+    }
+
+    struct MountedFileSystem {
+        let path: String
+        let id: [UInt8]
+        let isLocal: Bool
+        let totalBytes: Int64?
+        let freeBytes: Int64?
+
+        func matches(_ other: Self) -> Bool {
+            path == other.path && id == other.id && isLocal == other.isLocal
+        }
+
+        func reading(name: String) -> Reading {
+            Reading(name: name, totalBytes: totalBytes, freeBytes: freeBytes)
+        }
+    }
+
+    struct WatchedRoot {
+        let identity: () -> RootIdentity?
+        let fileSystem: () -> MountedFileSystem?
+        let hasNoInvalidation: () -> Bool
+    }
+
+    static func inspectMount(
+        _ path: String,
+        identity: @escaping () -> RootIdentity?,
+        fileSystem: @escaping () -> MountedFileSystem?,
+        watch: () -> WatchedRoot?,
+        classify: @escaping () -> (isInternal: Bool, name: String)?
+    ) -> OpenResult {
+        guard let firstIdentity = identity(),
+              let firstFS = fileSystem(), firstFS.path == path,
+              identity() == firstIdentity else { return .unavailable }
+        guard firstFS.isLocal else { return .excluded }
+
+        let watched = watch()
+        guard let metadata = classify(),
+              identity() == firstIdentity,
+              let lastFS = fileSystem(), firstFS.matches(lastFS),
+              identity() == firstIdentity else { return .unavailable }
+        guard !metadata.isInternal else { return .excluded }
+        guard let watched else { return .currentOnly(lastFS.reading(name: metadata.name)) }
+
+        return .monitored(Lease(read: {
+            guard watched.identity() == firstIdentity,
+                  identity() == firstIdentity else { return nil }
+            let descriptorFS = watched.fileSystem()
+            let pathFS = fileSystem()
+            let currentName = classify()?.name ?? metadata.name
+            // Failed capacity queries leave a gap. A successful query that disagrees
+            // with the admitted mount invalidates the lease even if the other query failed.
+            guard descriptorFS.map(firstFS.matches) != false,
+                  pathFS.map(firstFS.matches) != false,
+                  watched.identity() == firstIdentity,
+                  identity() == firstIdentity,
+                  watched.hasNoInvalidation() else { return nil }
+            if let descriptorFS, pathFS != nil {
+                return descriptorFS.reading(name: currentName)
+            }
+            return Reading(name: currentName, totalBytes: nil, freeBytes: nil)
+        }))
+    }
+
+    private final class MountRoot {
+        private let fd: Int32
+        private let queue: Int32
+
+        private init(fd: Int32, queue: Int32) {
+            self.fd = fd
+            self.queue = queue
+        }
+
+        deinit {
+            if queue >= 0 { close(queue) }
+            close(fd)
+        }
+
+        static func openMount(_ path: String) -> OpenResult {
+            inspectMount(path, identity: {
+                var info = stat()
+                return lstat(path, &info) == 0 ? RootIdentity(info) : nil
+            }, fileSystem: {
+                var info = statfs()
+                return statfs(path, &info) == 0 ? snapshot(info) : nil
+            }, watch: {
+                watchRoot(path)
+            }, classify: {
+                let url = URL(fileURLWithPath: path, isDirectory: true)
+                guard let info = try? url.resourceValues(forKeys: [.volumeIsInternalKey, .volumeNameKey]),
+                      let isInternal = info.volumeIsInternal else { return nil }
+                return (isInternal, info.volumeName ?? url.lastPathComponent)
+            })
+        }
+
+        private static func watchRoot(_ path: String) -> WatchedRoot? {
+            let fd = Darwin.open(path, O_EVTONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            let queue = kqueue()
+            let root = MountRoot(fd: fd, queue: queue)
+            var registration = kevent()
+            registration.ident = UInt(fd)
+            registration.filter = Int16(EVFILT_VNODE)
+            registration.flags = UInt16(EV_ADD | EV_CLEAR)
+            registration.fflags = UInt32(NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE)
+            guard queue >= 0, fcntl(queue, F_SETFD, FD_CLOEXEC) == 0,
+                  kevent(queue, &registration, 1, nil, 0, nil) == 0 else { return nil }
+            return WatchedRoot(identity: {
+                var info = stat()
+                return fstat(root.fd, &info) == 0 ? RootIdentity(info) : nil
+            }, fileSystem: {
+                var info = statfs()
+                return fstatfs(root.fd, &info) == 0 ? snapshot(info) : nil
+            }, hasNoInvalidation: {
+                var event = kevent()
+                var timeout = timespec()
+                return kevent(root.queue, nil, 0, &event, 1, &timeout) == 0
+            })
+        }
+
+        private static func snapshot(_ info: statfs) -> MountedFileSystem {
+            let path = withUnsafeBytes(of: info.f_mntonname) { bytes in
+                String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            }
+            let blockSize = Int64(info.f_bsize)
+            let total = Int64(exactly: info.f_blocks).map { $0.multipliedReportingOverflow(by: blockSize) }
+            let free = Int64(exactly: info.f_bavail).map { $0.multipliedReportingOverflow(by: blockSize) }
+            return MountedFileSystem(
+                path: path,
+                id: withUnsafeBytes(of: info.f_fsid) { Array($0) },
+                isLocal: info.f_flags & UInt32(MNT_LOCAL) != 0,
+                totalBytes: total.flatMap { !$0.overflow && $0.partialValue > 0 ? $0.partialValue : nil },
+                freeBytes: free.flatMap { !$0.overflow && $0.partialValue >= 0 ? $0.partialValue : nil }
+            )
+        }
     }
 }
 
@@ -83,8 +364,8 @@ struct CPUTicks {
 
 struct UsageSample: Codable, Equatable {
     let timestamp: Date
-    let diskFreeBytes: Int64
-    let memoryReclaimableFraction: Double
+    let diskFreeBytes: Int64?
+    let memoryReclaimableFraction: Double?
     var bootTime: Date? = nil
     var swapUsedBytes: Int64? = nil
     var swapTotalBytes: Int64? = nil
@@ -350,7 +631,7 @@ struct DiskTrendDetector {
     let rules: [DiskTrendRule]
 
     init(history: [UsageSample] = [], previousEvents: [DiskTrendEvent] = [], rules: [DiskTrendRule] = DiskTrendRule.defaults) {
-        self.history = Array(history.sorted { $0.timestamp < $1.timestamp }.suffix(80640))
+        self.history = Array(history.filter { $0.diskFreeBytes != nil }.sorted { $0.timestamp < $1.timestamp }.suffix(80640))
         self.rules = rules
         for event in previousEvents.sorted(by: { $0.observedAt < $1.observedAt }) {
             lastEmitted[Self.key(event.rule, event.effectiveDirection)] = event
@@ -369,12 +650,12 @@ struct DiskTrendDetector {
                     let cutoff = sample.timestamp.addingTimeInterval(-rule.seconds - 2)
                     while head < extremes.count && self.history[extremes[head]].timestamp < cutoff { head += 1 }
                     while extremes.count > head && direction.change(
-                        from: self.history[extremes.last!].diskFreeBytes, to: sample.diskFreeBytes
+                        from: self.history[extremes.last!].diskFreeBytes!, to: sample.diskFreeBytes!
                     ) <= 0 { extremes.removeLast() }
                     extremes.append(i)
                     if sample.timestamp > prior.observedAt,
-                       direction.change(from: self.history[extremes[head]].diskFreeBytes,
-                                        to: sample.diskFreeBytes) < rule.thresholdBytes / 2 {
+                       direction.change(from: self.history[extremes[head]].diskFreeBytes!,
+                                        to: sample.diskFreeBytes!) < rule.thresholdBytes / 2 {
                         lastEmitted.removeValue(forKey: key)
                         break
                     }
@@ -396,6 +677,7 @@ struct DiskTrendDetector {
     }
 
     mutating func observe(_ sample: UsageSample) -> [DiskTrendEvent] {
+        guard let free = sample.diskFreeBytes else { return [] }
         // Do not infer chronology if wall-clock time moved backwards.
         if let last = history.last, sample.timestamp <= last.timestamp { return [] }
         let gap = history.last.map { sample.timestamp.timeIntervalSince($0.timestamp) } ?? 0
@@ -408,10 +690,10 @@ struct DiskTrendDetector {
             let window = history.filter { $0.timestamp >= cutoff }
             for direction in DiskTrendDirection.allCases {
                 guard let extreme = window.max(by: {
-                    direction == .decrease ? $0.diskFreeBytes < $1.diskFreeBytes : $0.diskFreeBytes > $1.diskFreeBytes
+                    direction == .decrease ? $0.diskFreeBytes! < $1.diskFreeBytes! : $0.diskFreeBytes! > $1.diskFreeBytes!
                 }) else { continue }
                 let key = Self.key(rule.name, direction)
-                let change = direction.change(from: extreme.diskFreeBytes, to: sample.diskFreeBytes)
+                let change = direction.change(from: extreme.diskFreeBytes!, to: free)
                 guard change >= rule.thresholdBytes else {
                     if change < rule.thresholdBytes / 2 { lastEmitted.removeValue(forKey: key) }
                     continue
@@ -422,8 +704,8 @@ struct DiskTrendDetector {
                     if !materiallyWorse && !newWindow { continue }
                 }
                 let event = DiskTrendEvent(id: UUID(), rule: rule.name, startedAt: extreme.timestamp,
-                                          observedAt: sample.timestamp, freeBeforeBytes: extreme.diskFreeBytes,
-                                          freeAfterBytes: sample.diskFreeBytes, observationGapSeconds: gap,
+                                          observedAt: sample.timestamp, freeBeforeBytes: extreme.diskFreeBytes!,
+                                          freeAfterBytes: free, observationGapSeconds: gap,
                                           direction: direction, bootTimeBefore: extreme.bootTime,
                                           bootTimeAfter: sample.bootTime)
                 lastEmitted[key] = event

@@ -78,7 +78,7 @@ private struct GraphColorChoice {
     }
 
     static func external(_ volume: ExternalVolumeUsage, slot: Int) -> Self {
-        Self(label: volume.name, key: "disk.external." + volume.selectionKey, automatic: externalPalette[slot])
+        Self(label: volume.name, key: "disk.external.slot.\(slot + 1)", automatic: externalPalette[slot])
     }
 
     private var preferenceKey: String { "graphColor." + key }
@@ -296,34 +296,34 @@ private final class DesktopGraphView: NSView {
     private func drawMemory(chart: NSRect) {
         let memory: GraphColorChoice = .memory
         let pressure: GraphColorChoice = .pressure
-        let memoryValues = samples.map { $0.memoryReclaimableFraction * 100 }
-        let memoryAxis = AxisScale.nice(values: memoryValues, minimumSpan: 10, bounds: 0...100)
+        let memoryValues = samples.map { $0.memoryReclaimableFraction.map { $0 * 100 } }
+        let memoryAxis = AxisScale.nice(values: memoryValues.compactMap { $0 }, minimumSpan: 10, bounds: 0...100)
         drawAxis(memoryAxis, chart: chart, unit: "%", color: memory.color(for: wallpaperTone))
         let pressureAxis = AxisScale(lower: 0, upper: 2, step: 1)
         drawAxis(pressureAxis, chart: chart, unit: "", color: pressure.color(for: wallpaperTone), right: true,
                  labels: [0: "正常", 1: "注意", 2: "逼迫"])
         drawSeries(samples.map { $0.memoryPressure?.chartLevel }, chart: chart,
                    axis: pressureAxis, style: pressure, stepped: true)
-        drawSeries(memoryValues.map(Optional.some), chart: chart, axis: memoryAxis, style: memory)
+        drawSeries(memoryValues, chart: chart, axis: memoryAxis, style: memory)
     }
 
     private func drawStorage(chart: NSRect) {
         let disk: GraphColorChoice = .internalDisk
-        let diskValues = samples.map { Double($0.diskFreeBytes) / Self.bytesPerGiB }
-        let centeredDiskAxis = AxisScale.nice(values: diskValues, minimumSpan: 40, bounds: 0...Int.max)
+        let diskValues = samples.map { $0.diskFreeBytes.map { Double($0) / Self.bytesPerGiB } }
+        let centeredDiskAxis = AxisScale.nice(values: diskValues.compactMap { $0 }, minimumSpan: 40, bounds: 0...Int.max)
         let externalValues = external.map { series in
             samples.map { series.volume.freeBytes(in: $0).map { Double($0) / Self.bytesPerGiB } }
         }
         // Make room on opposite sides of the two scales when both lines can be drawn.
-        let separateAxes = !diskValues.isEmpty && externalValues.contains { $0.contains { $0 != nil } }
+        let separateAxes = diskValues.contains { $0 != nil } && externalValues.contains { $0.contains { $0 != nil } }
         let diskAxis = separateAxes ? centeredDiskAxis.addingHeadroom(above: true) : centeredDiskAxis
 
         drawAxis(diskAxis, chart: chart, unit: "", color: disk.color(for: wallpaperTone))
-        drawSeries(diskValues.map(Optional.some), chart: chart, axis: diskAxis, style: disk,
+        drawSeries(diskValues, chart: chart, axis: diskAxis, style: disk,
                    stabilizeSubpixelMovement: true)
         if !external.isEmpty {
             let valuesForScale = externalValues.flatMap { $0.compactMap { $0 } }
-                + external.map { Double($0.volume.freeBytes) / Self.bytesPerGiB }
+                + external.compactMap { $0.volume.freeBytes.map { Double($0) / Self.bytesPerGiB } }
             let centeredAxis = AxisScale.nice(values: valuesForScale, minimumSpan: 40, bounds: 0...Int.max)
             let axis = separateAxes ? centeredAxis.addingHeadroom(above: false) : centeredAxis
             drawAxis(axis, chart: chart, unit: "", color: .white, right: true)
@@ -591,6 +591,12 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     private static let storageMenuLimit = 10
     private static let includeMusicCachesKey = "includeMusicCachesInDiagnostics"
     private var history: [UsageSample] = []
+    // The refresh queue owns the live mount descriptors.
+    private let externalMounts = ExternalMountHistory()
+    private let launchTime = Date()
+    private var externalInventory: ExternalVolumeUsage.Inventory?
+    private var externalGraphCandidates: [ExternalVolumeUsage] = []
+    private var preferredExternalKey: String?
     private var externalSeries: [ExternalGraphSeries] = []
     private var hiddenExternalKeys = Set<String>()
     private var editingGraphColor: GraphColorChoice?
@@ -626,6 +632,11 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         NSApp.setActivationPolicy(.accessory)
         restorePreferences()
         createDesktopWidget()
+        for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification,
+                     NSWorkspace.didRenameVolumeNotification, NSWorkspace.didWakeNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(externalMountChanged(_:)),
+                                                              name: name, object: nil)
+        }
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
@@ -687,6 +698,12 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
+    @objc private func externalMountChanged(_ notification: Notification) {
+        refreshQueue.async { [weak self] in
+            self?.externalMounts.handleMountNotification(notification)
+        }
+    }
+
     private func refresh() {
         refreshQueue.async { [weak self] in
             guard let self else { return }
@@ -694,20 +711,18 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
             let disk = self.readDiskUsage()
             let memory = self.readMemoryUsage()
             let cpuUsage = self.readCPUUsage()
-            let externalVolumes = ExternalVolumeUsage.mounted()
-            var reading: UsageSample?
+            let externalVolumes = self.externalMounts.observe()
             var trendTriggered = false
-            if let disk, let memory {
-                let system = TransientDiagnostics.systemMemory()
-                let sample = UsageSample(timestamp: system.timestamp, diskFreeBytes: disk.available,
-                                         memoryReclaimableFraction: memory.reclaimableFraction,
-                                         bootTime: system.bootTime, swapUsedBytes: system.swapUsedBytes,
-                                         swapTotalBytes: system.swapTotalBytes,
-                                         systemObservationNotes: system.notes.map { "\($0.probe): \($0.status) (\($0.detail))" },
-                                         externalVolumes: externalVolumes.isEmpty ? nil : externalVolumes,
-                                         memoryPressure: memory.pressure, cpuUsageFraction: cpuUsage)
-                reading = sample
-                self.appendSample(sample)
+            let system = TransientDiagnostics.systemMemory()
+            let sample = UsageSample(timestamp: system.timestamp, diskFreeBytes: disk?.available,
+                                     memoryReclaimableFraction: memory?.reclaimableFraction,
+                                     bootTime: system.bootTime, swapUsedBytes: system.swapUsedBytes,
+                                     swapTotalBytes: system.swapTotalBytes,
+                                     systemObservationNotes: system.notes.map { "\($0.probe): \($0.status) (\($0.detail))" },
+                                     externalVolumes: externalVolumes?.historyObservations,
+                                     memoryPressure: memory?.pressure, cpuUsageFraction: cpuUsage)
+            self.appendSample(sample)
+            if disk != nil {
                 do {
                     let events = try self.trendDetector.observePersisting(sample) { events in
                         try self.retainedLogs.append(events, to: self.trendLogURL())
@@ -721,7 +736,6 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
             }
             if let disk { self.enqueueDiagnostics(freeBytes: disk.available, urgent: trendTriggered) }
             if let disk { self.enqueueBroadDiagnostics(freeBytes: disk.available, urgent: trendTriggered) }
-            let sample = reading
             DispatchQueue.main.async {
                 self.render(disk: disk, memory: memory, cpuUsage: cpuUsage,
                             externalVolumes: externalVolumes, sample: sample)
@@ -730,32 +744,56 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func render(disk: DiskUsage?, memory: MemoryUsage?, cpuUsage: Double?,
-                        externalVolumes: [ExternalVolumeUsage],
-                        sample: UsageSample?) {
+                        externalVolumes: ExternalVolumeUsage.Inventory?,
+                        sample: UsageSample) {
+        externalInventory = externalVolumes
+        let volumes = externalVolumes?.volumes ?? []
+        let statusVolumes = Array(volumes.prefix(ExternalVolumeUsage.monitorLimit))
         guard let button = statusItem.button else { return }
         let warning = disk.map { $0.availableFraction < 0.10 || $0.available < 50 * 1_024 * 1_024 * 1_024 } ?? false
         button.attributedTitle = statusBarTitle(disk: disk, memory: memory, cpuUsage: cpuUsage,
-                                                externalVolumes: externalVolumes, warning: warning)
+                                                externalVolumes: statusVolumes, warning: warning)
         button.contentTintColor = nil
         let diskSummary = disk.map { "空き \(format(bytes: $0.available))" } ?? "空き容量を確認中"
         let memorySummary = memory.map { "再利用可能 \(Int($0.reclaimableFraction * 100))%" } ?? "メモリを確認中"
-        let externalSummary = externalVolumes.map { "\($0.name) 空き \(format(bytes: $0.freeBytes))" }
+        let externalSummary = statusVolumes.map { volume in
+            volume.freeBytes.map { "\(volume.displayName) 空き \(format(bytes: $0))" }
+                ?? "\(volume.displayName) 容量の取得失敗"
+        }
         let cpuSummary = cpuUsage.map { "CPU使用率 \(wholePercent($0))" } ?? "CPU使用率を計測中"
         let accessibilitySummary = (externalSummary + [diskSummary, memorySummary, cpuSummary]).joined(separator: "、")
         button.setAccessibilityLabel(accessibilitySummary)
         button.toolTip = accessibilitySummary
-        if let sample { history.append(sample) }
-        updateExternalSeries(externalVolumes)
+        history.append(sample)
         updateDesktopGraph()
         refreshWallpaperPalette()
 
         capacityDetails = [disk.map {
             "Macintosh: 使用 \(format(bytes: $0.used)) / \(format(bytes: $0.total))（空き \(format(bytes: $0.available))）"
         } ?? "Macintosh: 容量を取得できませんでした"]
-        for volume in externalVolumes {
-            let used = max(0, volume.totalBytes - volume.freeBytes)
-            capacityDetails.append("\(volume.name): 使用 \(format(bytes: used)) / \(format(bytes: volume.totalBytes))（空き \(format(bytes: volume.freeBytes))）")
+        for volume in volumes {
+            let details: String
+            if let total = volume.totalBytes, let free = volume.freeBytes {
+                let used = max(0, total - free)
+                details = "使用 \(format(bytes: used)) / \(format(bytes: total))（空き \(format(bytes: free))）"
+            } else {
+                let free = volume.freeBytes.map { format(bytes: $0) } ?? "取得失敗"
+                let total = volume.totalBytes.map { format(bytes: $0) } ?? "取得失敗"
+                details = "空き \(free) / 全体 \(total)"
+            }
+            let historyNote = volume.seriesID == nil ? "（マウントの監視不可・現在値のみ）" : ""
+            capacityDetails.append("\(volume.displayName): \(details)\(historyNote)")
         }
+        if let externalVolumes {
+            let describedPaths = Set(volumes.compactMap(\.mountPath))
+            for path in externalVolumes.unresolvedMountPaths.subtracting(describedPaths).sorted() {
+                let label = URL(fileURLWithPath: path).lastPathComponent
+                capacityDetails.append("\(label): マウント中・ボリューム情報の取得失敗")
+            }
+        } else {
+            capacityDetails.append("外付けボリュームの接続状態を取得できませんでした")
+        }
+
         capacityDetails.append(memory.map {
             "メモリ: 再利用可能目安 \(format(bytes: Int64($0.reclaimable))) / \(format(bytes: Int64($0.total)))"
         } ?? "メモリ: 容量を取得できませんでした")
@@ -764,15 +802,17 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
-        let externalVolumes = externalSeries.map(\.volume)
-        if externalVolumes.count > 1 {
-            let selection = NSMenuItem(title: "外付けグラフの表示対象", action: nil, keyEquivalent: "")
+        if !externalGraphCandidates.isEmpty {
+            let selection = NSMenuItem(title: "外付けグラフの表示対象（同時に最大4台）", action: nil, keyEquivalent: "")
             let volumeMenu = NSMenu()
-            for volume in externalVolumes {
-                let item = volumeMenu.addItem(withTitle: volume.name, action: #selector(toggleExternalVolume(_:)), keyEquivalent: "")
+            let drawn = Set(externalSeries.map { $0.volume.selectionKey })
+            for volume in externalGraphCandidates {
+                let title = "\(volume.displayName)（\(externalStatus(volume))）"
+                let item = volumeMenu.addItem(withTitle: title, action: #selector(toggleExternalVolume(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = volume.selectionKey
-                item.state = hiddenExternalKeys.contains(volume.selectionKey) ? .off : .on
+                item.state = hiddenExternalKeys.contains(volume.selectionKey) ? .off
+                    : drawn.contains(volume.selectionKey) ? .on : .mixed
             }
             selection.submenu = volumeMenu
             menu.addItem(selection)
@@ -905,23 +945,33 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         }
     }
 
+    private func externalStatus(_ volume: ExternalVolumeUsage) -> String {
+        if let current = externalInventory?.volumes.first(where: { $0.seriesID == volume.seriesID }) {
+            return current.freeBytes == nil
+                ? "接続中・取得失敗" : "接続中"
+        }
+        if let observedAt = volume.observedAt, observedAt < launchTime { return "過去の系列" }
+        guard externalInventory?.unresolvedMountPaths.isEmpty == true else { return "過去の系列・接続状態不明" }
+        return "切断・監視終了"
+    }
+
     private func updateDesktopGraph() {
         let now = Date()
         history.removeAll { $0.timestamp < now.addingTimeInterval(-GraphRange.sevenDays.duration) }
         let visible = history.filter { $0.timestamp >= now.addingTimeInterval(-graphRange.duration) }
-        let external = externalSeries.filter { series in
-            externalSeries.count == 1 || !hiddenExternalKeys.contains(series.volume.selectionKey)
-        }
-        desktopGraph?.update(samples: visible, rangeTitle: graphRange.title, external: external)
+        externalGraphCandidates = ExternalVolumeUsage.graphCandidates(current: externalInventory?.volumes ?? [], samples: visible)
+        updateExternalSeries(ExternalVolumeUsage.graphVolumes(candidates: externalGraphCandidates, hidden: hiddenExternalKeys, preferred: preferredExternalKey))
+        desktopGraph?.update(samples: visible, rangeTitle: graphRange.title, external: externalSeries)
     }
 
     @objc private func toggleExternalVolume(_ sender: NSMenuItem) {
         guard let key = sender.representedObject as? String else { return }
-        if hiddenExternalKeys.remove(key) == nil {
+        if externalSeries.contains(where: { $0.volume.selectionKey == key }) {
             hiddenExternalKeys.insert(key)
-            sender.state = .off
+            if preferredExternalKey == key { preferredExternalKey = nil }
         } else {
-            sender.state = .on
+            hiddenExternalKeys.remove(key)
+            preferredExternalKey = key
         }
         updateDesktopGraph()
     }
@@ -973,9 +1023,12 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     private func addGraphColorMenu(to menu: NSMenu) {
         let item = NSMenuItem(title: "グラフの色と線", action: nil, keyEquivalent: "")
         let submenu = NSMenu()
-        let choices: [GraphColorChoice] = [.cpu, .memory, .pressure, .internalDisk] + externalSeries.map(\.color)
-        for choice in choices {
-            let seriesItem = NSMenuItem(title: choice.label, action: nil, keyEquivalent: "")
+        let builtIn: [GraphColorChoice] = [.cpu, .memory, .pressure, .internalDisk]
+        let choices = builtIn.map { ($0.label, $0) } + externalSeries.map { series in
+            ("外付け枠\(series.slot + 1)（\(series.volume.displayName)）", series.color)
+        }
+        for (title, choice) in choices {
+            let seriesItem = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             let options = graphStyleMenu(for: choice)
             seriesItem.submenu = options
             submenu.addItem(seriesItem)
@@ -1141,11 +1194,13 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
 
     private func appendSample(_ sample: UsageSample) {
         let url = sampleLogURL()
-        let reclaimableBytes = UInt64(Double(ProcessInfo.processInfo.physicalMemory) * sample.memoryReclaimableFraction)
         let iso = ISO8601DateFormatter()
-        var record: [String: Any] = ["ts": iso.string(from: sample.timestamp),
-                                     "free_bytes": sample.diskFreeBytes,
-                                     "reclaimable_memory_bytes": reclaimableBytes]
+        var record: [String: Any] = ["capacity_version": 3,
+                                     "ts": iso.string(from: sample.timestamp)]
+        if let free = sample.diskFreeBytes { record["free_bytes"] = free }
+        if let reclaimable = sample.memoryReclaimableFraction {
+            record["reclaimable_memory_bytes"] = UInt64(Double(ProcessInfo.processInfo.physicalMemory) * reclaimable)
+        }
         if let boot = sample.bootTime { record["boot_ts"] = iso.string(from: boot) }
         if let used = sample.swapUsedBytes { record["swap_used_bytes"] = used }
         if let total = sample.swapTotalBytes { record["swap_total_bytes"] = total }
@@ -1170,31 +1225,10 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         let iso = ISO8601DateFormatter()
         let cutoff = Date().addingTimeInterval(-GraphRange.sevenDays.duration)
         return text.split(separator: "\n").suffix(80_640).compactMap { line in
-            guard let data = line.data(using: .utf8),
-                  let json = RetainedLogs.capacityFields(from: data),
-                  let timestampText = json["ts"] as? String,
-                  let timestamp = iso.date(from: timestampText),
-                  timestamp >= cutoff,
-                  let free = (json["free_bytes"] as? NSNumber)?.int64Value,
-                  let reclaimable = (json["reclaimable_memory_bytes"] as? NSNumber)?.uint64Value else { return nil }
-            let externalVolumes = json["external_volumes"].flatMap { value -> [ExternalVolumeUsage]? in
-                guard JSONSerialization.isValidJSONObject(value),
-                      let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
-                return try? JSONDecoder().decode([ExternalVolumeUsage].self, from: data)
-            }
-            let cpu = (json["cpu_usage_fraction"] as? NSNumber)?.doubleValue
-            return UsageSample(
-                timestamp: timestamp,
-                diskFreeBytes: free,
-                memoryReclaimableFraction: Double(reclaimable) / Double(ProcessInfo.processInfo.physicalMemory),
-                bootTime: (json["boot_ts"] as? String).flatMap { iso.date(from: $0) },
-                swapUsedBytes: (json["swap_used_bytes"] as? NSNumber)?.int64Value,
-                swapTotalBytes: (json["swap_total_bytes"] as? NSNumber)?.int64Value,
-                systemObservationNotes: json["system_observation_notes"] as? [String],
-                externalVolumes: externalVolumes,
-                memoryPressure: (json["memory_pressure"] as? NSNumber).flatMap { MemoryPressureLevel(rawValue: $0.int32Value) },
-                cpuUsageFraction: cpu.flatMap { (0...1).contains($0) ? $0 : nil }
-            )
+            guard let sample = RetainedLogs.capacitySample(from: Data(line.utf8), dateParser: iso,
+                                                           physicalMemory: ProcessInfo.processInfo.physicalMemory),
+                  sample.timestamp >= cutoff else { return nil }
+            return sample
         }
     }
 
@@ -1302,7 +1336,8 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
             appendSymbol("externaldrive", to: title, color: .labelColor)
             var externalAttributes = textAttributes
             externalAttributes[.foregroundColor] = NSColor.labelColor
-            title.append(NSAttributedString(string: " \(formatWholeGigabytes(volume.freeBytes))", attributes: externalAttributes))
+            let free = volume.freeBytes.map { formatWholeGigabytes($0) } ?? "—"
+            title.append(NSAttributedString(string: " \(free)", attributes: externalAttributes))
         }
         if let disk {
             if title.length > 0 { title.append(NSAttributedString(string: "   ")) }

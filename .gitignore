@@ -23,3 +23,10 @@
 !/Tests/MacStorageMonitorTests/WallpaperPaletteTests.swift
 !/TransientDiagnostics.swift
 !/WallpaperPalette.swift
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/swift-tests.yml
+!/CONTRIBUTING.md
+!/SECURITY.md

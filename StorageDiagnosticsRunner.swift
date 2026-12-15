@@ -8,9 +8,11 @@ struct StorageDiagnosticsRunner {
         if arguments.count == 4 && arguments[1] == "--du" {
             runDiskUsage(path: arguments[2], expectedIdentity: arguments[3])
         }
-        guard CommandLine.arguments.count == 2, let freeBytes = Int64(CommandLine.arguments[1]) else { exit(64) }
-        let encoder = JSONEncoder()
-        try FileHandle.standardOutput.write(contentsOf: encoder.encode(StorageDiagnostics.collect(freeBytes: freeBytes)))
+        let includeMusicCaches = arguments.count == 3 && arguments[2] == StorageDiagnostics.includeMusicCachesArgument
+        guard arguments.count == 2 || includeMusicCaches,
+              let freeBytes = Int64(arguments[1]) else { exit(64) }
+        let snapshot = StorageDiagnostics.collect(freeBytes: freeBytes, includeMusicCaches: includeMusicCaches)
+        try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(snapshot))
     }
 
     private static func runDiskUsage(path: String, expectedIdentity: String) -> Never {

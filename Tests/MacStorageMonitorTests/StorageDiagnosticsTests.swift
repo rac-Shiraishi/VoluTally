@@ -194,18 +194,48 @@ final class StorageDiagnosticsTests: XCTestCase {
             XCTAssertTrue(timed.allSatisfy { !$0.complete && $0.reason == "time budget reached" })
         }
     }
-    func testExcludedCachePrefixesAreSkippedBeforeInspectingChildren() throws {
-        try withDirectory { root in
-            let media = root + "/com.apple.MusicCache"
-            try FileManager.default.createDirectory(atPath: media, withIntermediateDirectories: false)
+    func testMusicCachePreferenceControlsMeasurementAndComparison() throws {
+        try withDirectory { home in
+            let off = StorageDiagnostics.userCacheRoot(home: home)
+            let on = StorageDiagnostics.userCacheRoot(home: home, includeMusicCaches: true)
+            let media = off.path + "/com.apple.MusicCache"
+            try FileManager.default.createDirectory(atPath: media, withIntermediateDirectories: true)
             try Data(repeating: 0, count: 32_768).write(to: URL(fileURLWithPath: media + "/fixture"))
-            try Data([0]).write(to: URL(fileURLWithPath: root + "/ordinary"))
-            let target = StorageDiagnostics.Root(name: "cache", path: root, owner: "fixture",
-                                                 excludedChildPrefixes: ["com.apple.music", "com.apple.itunes"])
-            let measurement = try XCTUnwrap(StorageDiagnostics.measure(roots: [target]).first)
-            XCTAssertTrue(measurement.complete)
-            XCTAssertEqual(measurement.entries, 2)
-            XCTAssertLessThan(measurement.logicalBytes, 32_768)
+            try Data([0]).write(to: URL(fileURLWithPath: off.path + "/ordinary"))
+            let excluded = try XCTUnwrap(StorageDiagnostics.measure(roots: [off]).first)
+            let included = try XCTUnwrap(StorageDiagnostics.measure(roots: [on]).first)
+            XCTAssertTrue(excluded.complete && included.complete)
+            XCTAssertEqual(excluded.entries, 2)
+            XCTAssertEqual(included.entries, 4)
+            XCTAssertGreaterThan(included.logicalBytes - excluded.logicalBytes, 32_768)
+
+            func snapshot(_ item: StorageMeasurement) -> StorageSnapshot {
+                StorageSnapshot(timestamp: Date(), finishedAt: Date(), freeBytes: 0,
+                                swapUsedBytes: nil, measurements: [item], discoveryNotes: [])
+            }
+            let comparison = StorageComparison.compare(before: snapshot(excluded), after: snapshot(included))
+            XCTAssertTrue(comparison.deltas.isEmpty)
+            XCTAssertNil(comparison.unexplainedFreeDeltaBytes)
+            var legacy = excluded
+            legacy.excludedChildPrefixes = nil
+            let legacyComparison = StorageComparison.compare(before: snapshot(legacy), after: snapshot(included))
+            XCTAssertTrue(legacyComparison.deltas.isEmpty)
+        }
+    }
+
+    func testMusicCacheOptInIsPassedToHelperOnlyWhenEnabled() throws {
+        try withDirectory { root in
+            let automatic = try makeHelper(in: root, note: "default invocation", command: #"""
+                [ "$#" -eq 1 ] && exec /bin/cat "${0%/*}/payload.json"
+                exit 64
+                """#)
+            XCTAssertEqual(StorageDiagnostics.collectUsingHelper(automatic, freeBytes: 0).freeBytes, 42)
+            let optIn = try makeHelper(in: root, note: "opt in", command: #"""
+                [ "$#" -eq 2 ] && [ "$2" = --include-music-caches ] && exec /bin/cat "${0%/*}/payload.json"
+                exit 64
+                """#)
+            XCTAssertEqual(StorageDiagnostics.collectUsingHelper(optIn, freeBytes: 0).freeBytes, 0)
+            XCTAssertEqual(StorageDiagnostics.collectUsingHelper(optIn, freeBytes: 0, includeMusicCaches: true).freeBytes, 42)
         }
     }
 

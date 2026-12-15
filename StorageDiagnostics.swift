@@ -12,6 +12,7 @@ struct StorageMeasurement: Codable {
     var reason: String?
     var state: StoragePathState? = nil
     var rootIdentity: StorageRootIdentity? = nil
+    var excludedChildPrefixes: [String]? = nil
 }
 
 struct StorageRootIdentity: Codable, Equatable {
@@ -41,9 +42,12 @@ struct StorageSnapshot: Codable {
 }
 
 enum StorageDiagnostics {
+    static let includeMusicCachesArgument = "--include-music-caches"
+
     static func collectUsingHelper(
         _ executable: URL,
         freeBytes: Int64,
+        includeMusicCaches: Bool = false,
         timeout: TimeInterval = 50,
         outputLimit: Int = 16 * 1024 * 1024
     ) -> StorageSnapshot {
@@ -53,7 +57,8 @@ enum StorageDiagnostics {
                             swapUsedBytes: nil, measurements: [], discoveryNotes: [reason])
         }
 
-        switch runDiagnosticCommand(executable.path, arguments: [String(freeBytes)],
+        let arguments = [String(freeBytes)] + (includeMusicCaches ? [includeMusicCachesArgument] : [])
+        switch runDiagnosticCommand(executable.path, arguments: arguments,
                                     timeout: timeout, limit: outputLimit) {
         case .success(let data):
             guard let snapshot = try? JSONDecoder().decode(StorageSnapshot.self, from: data) else {
@@ -74,11 +79,16 @@ enum StorageDiagnostics {
         var path: String
         var owner: String
         var excluded: Set<String> = []
-        var excludedChildPrefixes: [String] = []
+        var excludedChildPrefixes: [String]? = nil
     }
     private struct Identity: Hashable { let device: Int32; let inode: UInt64 }
 
-    static func collect(freeBytes: Int64) -> StorageSnapshot {
+    static func userCacheRoot(home: String, includeMusicCaches: Bool = false) -> Root {
+        Root(name: "ユーザーキャッシュ", path: home + "/Library/Caches", owner: "既存監視対象: ユーザー",
+             excludedChildPrefixes: includeMusicCaches ? [] : ["com.apple.music", "com.apple.itunes"])
+    }
+
+    static func collect(freeBytes: Int64, includeMusicCaches: Bool = false) -> StorageSnapshot {
         let start = Date()
         let memory = TransientDiagnostics.systemMemory()
         let deleted = TransientDiagnostics.deletedOpenFiles()
@@ -86,12 +96,13 @@ enum StorageDiagnostics {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         var roots = [Root(name: "Simulator デバイス", path: home + "/Library/Developer/CoreSimulator/Devices", owner: "既存監視対象: Xcode"),
                      Root(name: "Xcode DerivedData", path: home + "/Library/Developer/Xcode/DerivedData", owner: "既存監視対象: Xcode"),
-                     Root(name: "ユーザーキャッシュ", path: home + "/Library/Caches", owner: "既存監視対象: ユーザー",
-                          excludedChildPrefixes: ["com.apple.music", "com.apple.itunes"]),
+                     userCacheRoot(home: home, includeMusicCaches: includeMusicCaches),
                      Root(name: "ユーザーツールキャッシュ", path: home + "/.cache", owner: "既存監視対象: ユーザー"),
                      Root(name: "npm キャッシュ", path: home + "/.npm", owner: "既存監視対象: npm")]
         var notes = ["稼働中の非原子的なmetadata標本です。走査中の変更・削除で差が出る場合があります。上限はsoft deadlineでありOS I/O停止の厳密な時間保証はありません。", "割当容量は st_blocks × 512。hardlink は全対象共通の device/inode で一度だけ計上。APFS clone・snapshot の排他的物理容量や削除回収量ではありません。", "対象外領域は未調査。登録のない tmp・隔離・作業領域の自動推測や全 host 探索は行いません。"]
-        notes.append("Music・iTunesのキャッシュは容量診断の対象外です。")
+        notes.append(includeMusicCaches
+                     ? "Music・iTunesのキャッシュをユーザーキャッシュの診断に含めます。"
+                     : "Music・iTunesのキャッシュは容量診断の対象外です。")
         let configured = configuredRoots(home: home)
         roots.append(contentsOf: configured.roots)
         notes.append(contentsOf: configured.notes)
@@ -170,7 +181,10 @@ enum StorageDiagnostics {
             var initial = true
             var finished = false
             init(_ root: Root) {
-                measurement = StorageMeasurement(name: root.name, path: root.path, owner: root.owner)
+                measurement = StorageMeasurement(
+                    name: root.name, path: root.path, owner: root.owner,
+                    excludedChildPrefixes: root.excludedChildPrefixes
+                )
             }
             func fail(_ reason: String) {
                 measurement.complete = false
@@ -215,10 +229,8 @@ enum StorageDiagnostics {
                         $0.withMemoryRebound(to: CChar.self, capacity: Int(entry.pointee.d_namlen) + 1) { String(cString: $0) }
                     }
                     if name == "." || name == ".." { continue }
-                    if frame.path == roots[index].path, !roots[index].excludedChildPrefixes.isEmpty {
-                        let lowercaseName = name.lowercased()
-                        if roots[index].excludedChildPrefixes.contains(where: lowercaseName.hasPrefix) { continue }
-                    }
+                    if frame.path == roots[index].path, let prefixes = roots[index].excludedChildPrefixes,
+                       !prefixes.isEmpty, prefixes.contains(where: name.lowercased().hasPrefix) { continue }
                     path = frame.path + "/" + name
                     parentFD = dirfd(frame.directory)
                 }

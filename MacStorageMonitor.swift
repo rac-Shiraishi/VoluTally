@@ -525,6 +525,7 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     private var previousCPUTicks: CPUTicks?
     private var latestStorageSnapshot: StorageSnapshot?
     private static let storageMenuLimit = 10
+    private static let includeMusicCachesKey = "includeMusicCachesInDiagnostics"
     private var history: [UsageSample] = []
     private var externalSeries: [ExternalGraphSeries] = []
     private var hiddenExternalKeys = Set<String>()
@@ -709,6 +710,17 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         }
 
         addStorageMenuItems(to: menu)
+        let settingsItem = NSMenuItem(title: "診断設定", action: nil, keyEquivalent: "")
+        let settings = NSMenu()
+        let musicItem = settings.addItem(withTitle: "Music・iTunesのキャッシュを診断対象に含める",
+                                         action: #selector(toggleMusicCacheDiagnostics(_:)), keyEquivalent: "")
+        musicItem.target = self
+        musicItem.state = UserDefaults.standard.bool(forKey: Self.includeMusicCachesKey) ? .on : .off
+        let explanation = settings.addItem(withTitle: "オンにするとmacOSがアクセス許可を求めることがあります。",
+                                           action: nil, keyEquivalent: "")
+        explanation.isEnabled = false
+        settingsItem.submenu = settings
+        menu.addItem(settingsItem)
         for issue in LogIssue.allCases {
             guard let message = logIssues[issue] else { continue }
             let action = issue == .regions || issue == .broadRegions
@@ -738,6 +750,13 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
         menu.addItem(.separator())
         menu.addItem(withTitle: versionDescription(), action: nil, keyEquivalent: "")
         menu.addItem(withTitle: "終了", action: #selector(quit(_:)), keyEquivalent: "q").target = self
+    }
+
+    @objc private func toggleMusicCacheDiagnostics(_ sender: NSMenuItem) {
+        let defaults = UserDefaults.standard
+        let enabled = !defaults.bool(forKey: Self.includeMusicCachesKey)
+        defaults.set(enabled, forKey: Self.includeMusicCachesKey)
+        sender.state = enabled ? .on : .off
     }
 
     private func orderedStorageMeasurements(in snapshot: StorageSnapshot) -> [StorageMeasurement] {
@@ -1279,7 +1298,10 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
             let elapsed = self.lastDiagnosticScan.map { Date().timeIntervalSince($0) } ?? .infinity
             guard elapsed >= (urgent ? 60 : 300) else { return }
             self.lastDiagnosticScan = Date()
-            let snapshot = self.collectStorageDiagnostics(freeBytes: freeBytes)
+            let snapshot = StorageDiagnostics.collectUsingHelper(
+                self.diagnosticsHelper, freeBytes: freeBytes,
+                includeMusicCaches: UserDefaults.standard.bool(forKey: Self.includeMusicCachesKey)
+            )
             do {
                 try self.retainedLogs.append([snapshot], to: self.snapshotLogURL())
                 let hourly = try self.retainedLogs.load(StorageSnapshot.self, from: self.hourlySnapshotLogURL())
@@ -1296,10 +1318,6 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
 
     private var diagnosticsHelper: URL {
         Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/StorageDiagnosticsRunner")
-    }
-
-    private func collectStorageDiagnostics(freeBytes: Int64) -> StorageSnapshot {
-        StorageDiagnostics.collectUsingHelper(diagnosticsHelper, freeBytes: freeBytes)
     }
 
     private func enqueueBroadDiagnostics(freeBytes: Int64, urgent: Bool) {

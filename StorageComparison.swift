@@ -62,6 +62,10 @@ enum StorageComparison {
             guard old.owner == new.owner, !old.owner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 exclusions.append("所有記載変更/不明: \(path) [\(old.owner) → \(new.owner)]"); continue
             }
+            guard old.excludedChildPrefixes == new.excludedChildPrefixes else {
+                exclusions.append("診断対象の設定変更: \(path)")
+                continue
+            }
             if old.complete && old.state != .absent && new.state == .absent {
                 exclusions.append("既知領域が不存在（ENOENT）: \(path) / 直前割当 \(signed(old.allocatedBytes))。回収量とは断定できず、容量差には加算しません。")
                 continue

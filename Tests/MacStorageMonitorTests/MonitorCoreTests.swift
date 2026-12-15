@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import MacStorageMonitor
 
@@ -41,29 +42,235 @@ final class MonitorCoreTests: XCTestCase {
         XCTAssertEqual(try decoder.decode(UsageSample.self, from: encoder.encode(sample)).cpuUsageFraction, 0.25)
     }
 
-    func testMonitoringSelectsAtMostFourDistinctExternalVolumesInNameOrder() {
-        let volumes = ["E", "C", "A", "B", "B", "D"].map {
-            ExternalVolumeUsage(id: $0, name: $0, totalBytes: 100, freeBytes: 50)
+    func testMountHistoryReusesOnlyAContinuouslyVerifiedLease() throws {
+        let first = "/SyntheticMounts/Backup"
+        let second = "/SyntheticMounts/Backup 1"
+        var listed: [String]? = [first, second, first]
+        var generation = 0
+        var capacity: Int64? = 0
+        var opened = 0
+        let open: (String) -> ExternalMountHistory.OpenResult = { path in
+            opened += 1
+            let mountedGeneration = generation
+            return .monitored(.init(read: {
+                guard listed?.contains(path) == true, generation == mountedGeneration else { return nil }
+                return .init(name: "Backup", totalBytes: 100, freeBytes: capacity)
+            }))
         }
-        XCTAssertEqual(ExternalVolumeUsage.monitored(volumes).map(\.name), ["A", "B", "C", "D"])
-        XCTAssertTrue(ExternalVolumeUsage.monitored([]).isEmpty)
+        let history = ExternalMountHistory(paths: { listed }, openMount: open)
+        func observe(_ path: String) throws -> ExternalVolumeUsage {
+            try XCTUnwrap(history.observe()?.volumes.first { $0.mountPath == path })
+        }
+        let original = try observe(first)
+        let simultaneous = try observe(second)
+        XCTAssertNotNil(original.seriesID)
+        XCTAssertNotEqual(original.seriesID, simultaneous.seriesID)
+        XCTAssertEqual(original.freeBytes, 0)
+        XCTAssertEqual(opened, 2)
+
+        capacity = nil
+        let missing = try observe(first)
+        XCTAssertEqual(original.seriesID, missing.seriesID)
+        let gap = UsageSample(timestamp: Date(), diskFreeBytes: 20, memoryReclaimableFraction: 0.5,
+                              externalVolumes: [missing], cpuUsageFraction: 0.25)
+        XCTAssertNil(original.freeBytes(in: gap))
+
+        generation += 1 // Replacement between enumerations, with the same display name and path.
+        let replacement = try observe(first)
+        XCTAssertNotEqual(original.seriesID, replacement.seriesID)
+        history.invalidate(path: first)
+        let afterNotification = try observe(first)
+        XCTAssertNotEqual(replacement.seriesID, afterNotification.seriesID)
+        listed = [second]
+        XCTAssertEqual(history.observe()?.volumes.count, 1)
+        listed = [first, second]
+        let reconnected = try observe(first)
+        XCTAssertNotEqual(afterNotification.seriesID, reconnected.seriesID)
+        listed = nil
+        XCTAssertNil(history.observe())
+        listed = [first]
+        let recovered = try observe(first)
+        XCTAssertNotEqual(reconnected.seriesID, recovered.seriesID)
+        let restarted = ExternalMountHistory(paths: { listed }, openMount: open)
+        XCTAssertNotEqual(recovered.seriesID, restarted.observe()?.volumes.first?.seriesID)
     }
 
-    func testExternalHistoryUsesVolumeUUIDAndLeavesUnobservedSamplesEmpty() throws {
-        let drive = ExternalVolumeUsage(id: "ssd-a", name: "Backup", totalBytes: 1_000, freeBytes: 500)
-        let other = ExternalVolumeUsage(id: "ssd-b", name: "Backup", totalBytes: 1_000, freeBytes: 700)
-        let reconnect = ExternalVolumeUsage(id: "ssd-a", name: "Renamed", totalBytes: 1_000, freeBytes: 400)
-        let legacy = UsageSample(timestamp: Date(), diskFreeBytes: 99, memoryReclaimableFraction: 0.5)
-        var sample = legacy
-        sample.externalVolumes = [other, reconnect]
-        let decoded = try JSONDecoder().decode(UsageSample.self, from: JSONEncoder().encode(sample))
-        XCTAssertEqual(drive.freeBytes(in: decoded), 400)
-        XCTAssertEqual(other.freeBytes(in: decoded), 700)
-        XCTAssertNil(drive.freeBytes(in: legacy))
-        sample.externalVolumes = [other]
-        XCTAssertNil(drive.freeBytes(in: sample))
-        let decodedLegacy = try JSONDecoder().decode(UsageSample.self, from: JSONEncoder().encode(legacy))
-        XCTAssertNil(decodedLegacy.externalVolumes)
+    func testOtherVolumeRenameKeepsExistingWatchAndSeries() throws {
+        let first = "/SyntheticMounts/Backup"
+        let second = "/SyntheticMounts/Archive"
+        let renamedSecond = "/SyntheticMounts/Archive Renamed"
+        var listed = [first, second]
+        var opens: [String: Int] = [:]
+        let history = ExternalMountHistory(paths: { listed }, openMount: { path in
+            opens[path, default: 0] += 1
+            return .monitored(.init(read: {
+                .init(name: URL(fileURLWithPath: path).lastPathComponent, totalBytes: 100, freeBytes: 40)
+            }))
+        })
+        let before = try XCTUnwrap(history.observe()).historyObservations
+        let original = try XCTUnwrap(before.first { $0.mountPath == first }?.seriesID)
+        let originalSecond = try XCTUnwrap(before.first { $0.mountPath == second }?.seriesID)
+
+        listed = [first, renamedSecond]
+        history.handleMountNotification(Notification(name: NSWorkspace.didRenameVolumeNotification, userInfo: [
+            NSWorkspace.oldVolumeURLUserInfoKey: URL(fileURLWithPath: second),
+            NSWorkspace.volumeURLUserInfoKey: URL(fileURLWithPath: renamedSecond)
+        ]))
+
+        let after = try XCTUnwrap(history.observe()).historyObservations
+        XCTAssertEqual(after.first { $0.mountPath == first }?.seriesID, original)
+        XCTAssertEqual(opens[first], 1)
+        XCTAssertNil(after.first { $0.mountPath == second })
+        let renamedSeries = try XCTUnwrap(after.first { $0.mountPath == renamedSecond }?.seriesID)
+        XCTAssertNotEqual(renamedSeries, originalSecond)
+    }
+
+    func testMountHistoryDoesNotPersistUnmonitoredOrInvalidatedReadings() throws {
+        let path = "/SyntheticMounts/Backup"
+        let value = ExternalMountHistory.Reading(name: "Backup", totalBytes: 100, freeBytes: 40)
+        let currentOnly = ExternalMountHistory(paths: { [path] }, openMount: { _ in .currentOnly(value) })
+        let current = try XCTUnwrap(currentOnly.observe())
+        XCTAssertEqual(current.volumes.first?.freeBytes, 40)
+        XCTAssertTrue(current.historyObservations.isEmpty)
+        XCTAssertTrue(ExternalVolumeUsage.graphCandidates(current: current.volumes, samples: []).isEmpty)
+
+        let removedDuringOpen = ExternalMountHistory(paths: { [path] }, openMount: { _ in
+            .monitored(.init(read: { nil }))
+        })
+        let unavailable = try XCTUnwrap(removedDuringOpen.observe())
+        XCTAssertEqual(unavailable.unresolvedMountPaths, [path])
+        XCTAssertTrue(unavailable.volumes.isEmpty)
+    }
+
+    func testMountInspectionWithoutWatchRequiresStableLocalExternalRoot() throws {
+        let path = "/SyntheticMounts/Backup"
+        let root = ExternalMountHistory.RootIdentity(device: 7, inode: 2)
+        var identity = root
+        var mountPath = path
+        var isLocal = true
+        var isInternal = false
+        var replacesRootDuringClassification = false
+        let history = ExternalMountHistory(paths: { [path] }, openMount: { path in
+            ExternalMountHistory.inspectMount(path, identity: { identity }, fileSystem: {
+                .init(path: mountPath, id: [7], isLocal: isLocal, totalBytes: 100, freeBytes: 40)
+            }, watch: { nil }, classify: {
+                if replacesRootDuringClassification {
+                    identity = .init(device: 8, inode: 2)
+                }
+                return (isInternal, "Backup")
+            })
+        })
+
+        let inventory = try XCTUnwrap(history.observe())
+        XCTAssertEqual(inventory.volumes.first?.freeBytes, 40)
+        XCTAssertNil(inventory.volumes.first?.seriesID)
+        XCTAssertTrue(inventory.historyObservations.isEmpty)
+        XCTAssertTrue(inventory.unresolvedMountPaths.isEmpty)
+
+        mountPath = "/SyntheticMounts"
+        XCTAssertEqual(history.observe()?.unresolvedMountPaths, [path])
+        mountPath = path
+        isLocal = false
+        XCTAssertEqual(history.observe()?.volumes, [])
+        isLocal = true
+        isInternal = true
+        XCTAssertEqual(history.observe()?.volumes, [])
+        isInternal = false
+        replacesRootDuringClassification = true
+        XCTAssertEqual(history.observe()?.unresolvedMountPaths, [path])
+    }
+
+    func testMountInspectionKeepsCapacityGapsOnlyWithVerifiedContinuity() throws {
+        let path = "/SyntheticMounts/Backup"
+        let root = ExternalMountHistory.RootIdentity(device: 7, inode: 2)
+        let fs = ExternalMountHistory.MountedFileSystem(
+            path: path, id: [7], isLocal: true, totalBytes: 100, freeBytes: 40
+        )
+        var pathFS: ExternalMountHistory.MountedFileSystem? = fs
+        var descriptorFS: ExternalMountHistory.MountedFileSystem? = fs
+        var pathIdentity: ExternalMountHistory.RootIdentity? = root
+        var noInvalidation = true
+        var displayName = "Backup"
+        let history = ExternalMountHistory(paths: { [path] }, openMount: { path in
+            ExternalMountHistory.inspectMount(path, identity: { pathIdentity }, fileSystem: { pathFS },
+                                              watch: {
+                .init(identity: { root }, fileSystem: { descriptorFS }, hasNoInvalidation: { noInvalidation })
+            }, classify: { (false, displayName) })
+        })
+
+        let original = try XCTUnwrap(history.observe()?.historyObservations.first)
+        XCTAssertNotNil(original.seriesID)
+        XCTAssertEqual(original.freeBytes, 40)
+
+        descriptorFS = nil
+        let descriptorGap = try XCTUnwrap(history.observe()?.historyObservations.first)
+        XCTAssertEqual(descriptorGap.seriesID, original.seriesID)
+        XCTAssertNil(descriptorGap.totalBytes)
+        XCTAssertNil(descriptorGap.freeBytes)
+
+        descriptorFS = fs
+        pathFS = nil
+        let pathGap = try XCTUnwrap(history.observe()?.historyObservations.first)
+        XCTAssertEqual(pathGap.seriesID, original.seriesID)
+        XCTAssertNil(pathGap.totalBytes)
+        XCTAssertNil(pathGap.freeBytes)
+        pathFS = fs
+        XCTAssertEqual(history.observe()?.historyObservations.first, original)
+
+        displayName = "Renamed Backup"
+        let url = URL(fileURLWithPath: path)
+        history.handleMountNotification(Notification(name: NSWorkspace.didRenameVolumeNotification, userInfo: [
+            NSWorkspace.oldVolumeURLUserInfoKey: url,
+            NSWorkspace.volumeURLUserInfoKey: url
+        ]))
+        let renamed = try XCTUnwrap(history.observe()?.historyObservations.first)
+        XCTAssertEqual(renamed.name, displayName)
+        XCTAssertEqual(renamed.seriesID, original.seriesID)
+
+        noInvalidation = false
+        descriptorFS = nil
+        XCTAssertEqual(history.observe()?.unresolvedMountPaths, [path])
+        noInvalidation = true
+        descriptorFS = fs
+        let recovered = try XCTUnwrap(history.observe()?.historyObservations.first)
+        XCTAssertNotEqual(recovered.seriesID, original.seriesID)
+
+        pathIdentity = nil
+        descriptorFS = nil
+        XCTAssertEqual(history.observe()?.unresolvedMountPaths, [path])
+        pathIdentity = root
+        descriptorFS = fs
+        XCTAssertNotNil(history.observe()?.historyObservations.first)
+
+        pathFS = nil
+        descriptorFS = .init(path: path, id: [8], isLocal: true, totalBytes: 100, freeBytes: 40)
+        XCTAssertEqual(history.observe()?.unresolvedMountPaths, [path])
+    }
+
+    func testGraphRestoresSeriesByTimeAndIgnoresLegacyUUIDs() throws {
+        let previous = ExternalVolumeUsage(name: "Backup", totalBytes: 100, freeBytes: 0, seriesID: UUID())
+        let legacy = ExternalVolumeUsage(id: "duplicate", name: "Backup", totalBytes: 200, freeBytes: 30)
+        let timestamp = Date()
+        let sample = UsageSample(timestamp: timestamp, diskFreeBytes: 50, memoryReclaimableFraction: 0.5,
+                                 externalVolumes: [legacy, previous, legacy])
+        let neverMeasured = ExternalVolumeUsage(name: "No readings", totalBytes: nil, freeBytes: nil, seriesID: UUID())
+        let gap = UsageSample(timestamp: timestamp.addingTimeInterval(30), diskFreeBytes: nil,
+                              memoryReclaimableFraction: nil, externalVolumes: [neverMeasured])
+        let active = (1...4).map {
+            ExternalVolumeUsage(name: "Backup \($0)", totalBytes: 200, freeBytes: 140, seriesID: UUID())
+        }
+        let candidates = ExternalVolumeUsage.graphCandidates(current: active + [neverMeasured], samples: [sample, gap])
+        XCTAssertEqual(candidates.compactMap(\.seriesID), active.compactMap(\.seriesID) + [try XCTUnwrap(previous.seriesID)])
+        let restored = try XCTUnwrap(candidates.last)
+        XCTAssertEqual(restored.observedAt, timestamp)
+        XCTAssertEqual(restored.freeBytes(in: sample), 0)
+        XCTAssertNil(restored.freeBytes(in: gap))
+        XCTAssertNil(restored.freeBytes)
+        XCTAssertNil(legacy.freeBytes(in: sample))
+        XCTAssertEqual(ExternalVolumeUsage.graphVolumes(candidates: candidates, hidden: []), active)
+        let selected = ExternalVolumeUsage.graphVolumes(candidates: candidates, hidden: [],
+                                                        preferred: previous.selectionKey)
+        XCTAssertEqual(selected, Array(active.prefix(3)) + [restored])
     }
 
     func testMemoryPressureIsOptionalAndUsesKernelLevels() throws {

@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 import Darwin
 
@@ -136,10 +137,56 @@ final class RetainedLogs {
     }
     static func capacityFields(from data: Data) -> [String: Any]? {
         guard let fields = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              fields["ts"] is String, fields["free_bytes"] is NSNumber,
-              fields["reclaimable_memory_bytes"] is NSNumber else { return nil }
+              fields["ts"] is String else { return nil }
+        if let version = (fields["capacity_version"] as? NSNumber)?.intValue, version == 2 || version == 3 {
+            let numericKeys = ["free_bytes", "total_bytes", "reclaimable_memory_bytes"]
+            guard numericKeys.allSatisfy({ key in
+                guard let value = fields[key] else { return true }
+                return (value as? NSNumber).map { CFGetTypeID($0) != CFBooleanGetTypeID() && $0.int64Value >= 0 } ?? false
+            }) else { return nil }
+            if let volumes = fields["external_volumes"] {
+                guard JSONSerialization.isValidJSONObject(volumes),
+                      let encoded = try? JSONSerialization.data(withJSONObject: volumes),
+                      (try? JSONDecoder().decode([ExternalVolumeUsage].self, from: encoded)) != nil else { return nil }
+            }
+        } else {
+            guard fields["free_bytes"] is NSNumber,
+                  fields["reclaimable_memory_bytes"] is NSNumber else { return nil }
+        }
         return fields
     }
+    static func capacitySample(from data: Data, dateParser: ISO8601DateFormatter,
+                               physicalMemory: UInt64) -> UsageSample? {
+        guard let json = capacityFields(from: data),
+              let timestampText = json["ts"] as? String,
+              let timestamp = dateParser.date(from: timestampText) else { return nil }
+        let free = (json["free_bytes"] as? NSNumber)?.int64Value
+        let reclaimable = (json["reclaimable_memory_bytes"] as? NSNumber)?.uint64Value
+        let version = (json["capacity_version"] as? NSNumber)?.intValue
+        let externalVolumes = json["external_volumes"].flatMap { value -> [ExternalVolumeUsage]? in
+            guard JSONSerialization.isValidJSONObject(value),
+                  let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
+            return (try? JSONDecoder().decode([ExternalVolumeUsage].self, from: data))?.map { volume in
+                var volume = volume
+                if version != 3 || volume.id != nil { volume.seriesID = nil }
+                return volume
+            }
+        }
+        let cpu = (json["cpu_usage_fraction"] as? NSNumber)?.doubleValue
+        return UsageSample(
+            timestamp: timestamp,
+            diskFreeBytes: free,
+            memoryReclaimableFraction: reclaimable.map { Double($0) / Double(physicalMemory) },
+            bootTime: (json["boot_ts"] as? String).flatMap { dateParser.date(from: $0) },
+            swapUsedBytes: (json["swap_used_bytes"] as? NSNumber)?.int64Value,
+            swapTotalBytes: (json["swap_total_bytes"] as? NSNumber)?.int64Value,
+            systemObservationNotes: json["system_observation_notes"] as? [String],
+            externalVolumes: externalVolumes,
+            memoryPressure: (json["memory_pressure"] as? NSNumber).flatMap { MemoryPressureLevel(rawValue: $0.int32Value) },
+            cpuUsageFraction: cpu.flatMap { (0...1).contains($0) ? $0 : nil }
+        )
+    }
+
     // Date parsing is serialized by the shared retention lock.
     private let standardDateParser = ISO8601DateFormatter()
     private let fractionalDateParser: ISO8601DateFormatter = {

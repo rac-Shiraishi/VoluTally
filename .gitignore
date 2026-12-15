@@ -1,0 +1,25 @@
+# Review each new file before adding it to the repository.
+/*
+!/.gitignore
+!/Tests/
+/Tests/*
+!/Tests/MacStorageMonitorTests/
+/Tests/MacStorageMonitorTests/*
+!/LICENSE
+!/LogRetention.swift
+!/MacStorageMonitor.swift
+!/MonitorCore.swift
+!/Package.swift
+!/README.md
+!/StorageComparison.swift
+!/StorageDiagnostics.swift
+!/StorageDiagnosticsRunner.swift
+!/Tests/MacStorageMonitorTests/DiskTrendTests.swift
+!/Tests/MacStorageMonitorTests/LogRetentionTests.swift
+!/Tests/MacStorageMonitorTests/MonitorCoreTests.swift
+!/Tests/MacStorageMonitorTests/StorageComparisonTests.swift
+!/Tests/MacStorageMonitorTests/StorageDiagnosticsTests.swift
+!/Tests/MacStorageMonitorTests/TransientDiagnosticsTests.swift
+!/Tests/MacStorageMonitorTests/WallpaperPaletteTests.swift
+!/TransientDiagnostics.swift
+!/WallpaperPalette.swift

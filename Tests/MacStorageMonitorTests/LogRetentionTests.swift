@@ -41,13 +41,16 @@ final class LogRetentionTests: XCTestCase {
     }
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private func fixture(_ body: (URL) throws -> Void) throws {
-        let root = URL(fileURLWithPath: "/private/tmp/monitor-retention-tests").appendingPathComponent(UUID().uuidString)
+        let scratch = ProcessInfo.processInfo.environment["TMP"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.temporaryDirectory
+        let root = scratch.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try body(root)
     }
-    private func write(_ entries: [Entry], _ url: URL) throws {
+    private func write(_ entries: [Entry], _ url: URL, pretty: Bool = false) throws {
         let encoder = JSONEncoder(); encoder.dateEncodingStrategy = .iso8601
+        if pretty { encoder.outputFormatting = .prettyPrinted }
         try encoder.encode(entries).write(to: url)
     }
     func testExpiryTriesOtherFilesAndRetriesAfterReplacementFailure() throws {
@@ -59,9 +62,12 @@ final class LogRetentionTests: XCTestCase {
             try write(entries, first)
             try write(entries, second)
             let original = try Data(contentsOf: first)
-            let failing = RetainedLogs(root: root, atomicWrite: { data, url in
-                if url == first { throw CocoaError(.fileWriteUnknown) }
-                try data.write(to: url, options: .atomic)
+            let failing = RetainedLogs(root: root, publishLines: { staging, url in
+                if url.lastPathComponent == first.lastPathComponent + "l",
+                   FileManager.default.fileExists(atPath: url.path) {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                guard rename(staging.path, url.path) == 0 else { throw POSIXError(.EIO) }
             })
             XCTAssertThrowsError(try failing.maintain(now: now, force: true))
             XCTAssertEqual(try Data(contentsOf: first), original)
@@ -151,6 +157,158 @@ final class LogRetentionTests: XCTestCase {
         }
     }
 
+    func testMigrationPreservesOriginalAndAppendsWithoutReplacingHistory() throws {
+        try fixture { root in
+            let url = root.appendingPathComponent("storage-snapshots.json")
+            let active = root.appendingPathComponent("storage-snapshots.jsonl")
+            let large = String(repeating: "{ \"\n ] 雪", count: 12_000)
+            try write([Entry(timestamp: now, value: large), Entry(timestamp: now, value: "second")], url, pretty: true)
+            let original = try Data(contentsOf: url)
+            let store = RetainedLogs(root: root)
+            try store.maintain(now: now, force: true)
+            let before = try Data(contentsOf: active)
+            let fileNumber = try FileManager.default.attributesOfItem(atPath: active.path)[.systemFileNumber] as? NSNumber
+            try store.append([Entry(timestamp: now, value: "appended")], to: url, now: now)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+            XCTAssertTrue(try Data(contentsOf: active).starts(with: before))
+            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: active.path)[.systemFileNumber] as? NSNumber, fileNumber)
+            let restarted = RetainedLogs(root: root)
+            XCTAssertEqual(try restarted.load(Entry.self, from: url).map(\.value), [large, "second", "appended"])
+        }
+    }
+
+    func testMalformedLegacyTailNeverPublishesValidPrefix() throws {
+        try fixture { root in
+            let url = root.appendingPathComponent("storage-snapshots.json")
+            try write([Entry(timestamp: now, value: "valid")], url)
+            var original = try Data(contentsOf: url)
+            original.removeLast()
+            original.append(contentsOf: ",]".utf8)
+            try original.write(to: url)
+            let store = RetainedLogs(root: root)
+            XCTAssertTrue(try store.maintain(now: now, force: true).protectedFiles.contains(url.lastPathComponent))
+            XCTAssertThrowsError(try store.append([Entry(timestamp: now, value: "new")], to: url, now: now))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("storage-snapshots.jsonl").path))
+            XCTAssertEqual(try Data(contentsOf: url), original)
+        }
+    }
+
+    func testMigrationAtCommittedLimitPreservesOriginalsAndAllowsContinuedWrites() throws {
+        try fixture { root in
+            let detail = root.appendingPathComponent("storage-snapshots.json")
+            let hourly = root.appendingPathComponent("storage-hourly-snapshots.json")
+            let samples = root.appendingPathComponent("capacity-samples.jsonl")
+            let evictable = Entry(timestamp: now.addingTimeInterval(-600), value: String(repeating: "x", count: 3500))
+            try write([evictable, Entry(timestamp: now, value: "keep detail")], detail)
+            try write([Entry(timestamp: now, value: "keep hourly")], hourly)
+            let detailOriginal = try Data(contentsOf: detail)
+            let hourlyOriginal = try Data(contentsOf: hourly)
+            let committed = detailOriginal.count + hourlyOriginal.count
+            let first = RetainedLogs(root: root, byteLimit: committed * 2)
+            let initial = try first.maintain(now: now, force: true)
+            XCTAssertEqual(initial.backupBytes, committed)
+            XCTAssertEqual(try first.load(Entry.self, from: detail).map(\.value), [evictable.value, "keep detail"])
+            let restarted = RetainedLogs(root: root, byteLimit: committed * 2)
+            let stamp = ISO8601DateFormatter().string(from: now)
+            try restarted.appendLine("{\"ts\":\"\(stamp)\",\"capacity_version\":3}", to: samples, now: now)
+            try restarted.append([Entry(timestamp: now, value: "new detail")], to: detail, now: now)
+            XCTAssertEqual(try restarted.load(Entry.self, from: detail).map(\.value), ["keep detail", "new detail"])
+            XCTAssertEqual(try restarted.load(Entry.self, from: hourly).map(\.value), ["keep hourly"])
+            XCTAssertFalse(try restarted.readText(from: samples).isEmpty)
+            XCTAssertEqual(try Data(contentsOf: detail), detailOriginal)
+            XCTAssertEqual(try Data(contentsOf: hourly), hourlyOriginal)
+            XCTAssertLessThanOrEqual(restarted.status.bytes, committed)
+            XCTAssertEqual(restarted.status.backupBytes, committed)
+        }
+    }
+
+    func testUnverifiedActiveFileCannotHideLegacyOrClaimArchiveAllowance() throws {
+        try fixture { root in
+            let legacy = root.appendingPathComponent("storage-snapshots.json")
+            let active = root.appendingPathComponent("storage-snapshots.jsonl")
+            try write([Entry(timestamp: now, value: "original")], legacy)
+            try Data().write(to: active)
+            let store = RetainedLogs(root: root)
+            XCTAssertEqual(try store.maintain(now: now, force: true).backupBytes, 0)
+            XCTAssertEqual(try store.load(Entry.self, from: legacy).map(\.value), ["original"])
+            XCTAssertThrowsError(try store.append([Entry(timestamp: now, value: "new")], to: legacy, now: now))
+            XCTAssertEqual(try Data(contentsOf: active), Data())
+        }
+    }
+
+    func testStartupDiscardsInterruptedMigrationStageAndProtectsUnsafeActiveFile() throws {
+        try fixture { root in
+            let url = root.appendingPathComponent("storage-snapshots.json")
+            let stage = root.appendingPathComponent(".retained-storage-snapshots.jsonl.staging")
+            try write([Entry(timestamp: now, value: "original")], url)
+            try Data(repeating: 32, count: 5000).write(to: stage)
+            let unsafe = root.appendingPathComponent("broad-storage-snapshots.jsonl")
+            try FileManager.default.createSymbolicLink(at: unsafe, withDestinationURL: url)
+            let store = RetainedLogs(root: root, byteLimit: 5000)
+            try store.append([Entry(timestamp: now, value: "appended")], to: url, now: now)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stage.path))
+            XCTAssertEqual(try store.load(Entry.self, from: url).map(\.value), ["original", "appended"])
+            XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: unsafe.path), url.path)
+        }
+    }
+
+    func testFailedDetailMigrationDoesNotSkipHourlyOrCapacityWrites() throws {
+        try fixture { root in
+            let detailed = root.appendingPathComponent("storage-snapshots.json")
+            let hourly = root.appendingPathComponent("storage-hourly-snapshots.json")
+            let samples = root.appendingPathComponent("capacity-samples.jsonl")
+            try write([Entry(timestamp: now, value: "original")], detailed)
+            let store = RetainedLogs(root: root, publishLines: { staging, url in
+                if url.lastPathComponent == "storage-snapshots.jsonl" { throw POSIXError(.EIO) }
+                guard rename(staging.path, url.path) == 0 else { throw POSIXError(.EIO) }
+            })
+            let snapshot = StorageSnapshot(timestamp: now, finishedAt: now, freeBytes: 1,
+                                           measurements: [], discoveryNotes: [])
+            XCTAssertThrowsError(try store.appendDiagnosticSnapshot(snapshot, to: detailed, hourly: hourly, now: now))
+            XCTAssertEqual(try store.load(StorageSnapshot.self, from: hourly).map(\.timestamp), [now])
+            let date = ISO8601DateFormatter().string(from: now)
+            try store.appendLine("{\"ts\":\"\(date)\",\"capacity_version\":3}", to: samples, now: now)
+            XCTAssertThrowsError(try store.maintain(now: now))
+            XCTAssertEqual(try store.load(Entry.self, from: detailed).map(\.value), ["original"])
+        }
+    }
+
+    func testHourlyCadenceAcrossRestartAndReplacement() throws {
+        try fixture { root in
+            let url = root.appendingPathComponent("storage-hourly-snapshots.json")
+            let active = root.appendingPathComponent("storage-hourly-snapshots.jsonl")
+            func snapshot(_ offset: TimeInterval) -> StorageSnapshot {
+                let time = now.addingTimeInterval(offset)
+                return StorageSnapshot(timestamp: time, finishedAt: time, freeBytes: 0,
+                                       measurements: [], discoveryNotes: [])
+            }
+            let first = RetainedLogs(root: root)
+            try first.appendHourlySnapshot(snapshot(0), to: url, now: now)
+            let restarted = RetainedLogs(root: root)
+            try restarted.appendHourlySnapshot(snapshot(3599), to: url, now: now.addingTimeInterval(3599))
+            try restarted.appendHourlySnapshot(snapshot(3600), to: url, now: now.addingTimeInterval(3600))
+            XCTAssertEqual(try restarted.load(StorageSnapshot.self, from: url).map(\.timestamp),
+                           [now, now.addingTimeInterval(3600)])
+            try Data().write(to: active, options: .atomic)
+            try restarted.appendHourlySnapshot(snapshot(3610), to: url, now: now.addingTimeInterval(3610))
+            XCTAssertEqual(try restarted.load(StorageSnapshot.self, from: url).map(\.timestamp),
+                           [now.addingTimeInterval(3610)])
+        }
+    }
+
+    func testStreamingStartupFiltersOldAndMalformedSamples() throws {
+        try fixture { root in
+            let url = root.appendingPathComponent("capacity-samples.jsonl")
+            let parser = ISO8601DateFormatter()
+            func row(_ offset: TimeInterval, _ bytes: Int) -> String {
+                "{\"ts\":\"\(parser.string(from: now.addingTimeInterval(offset)))\",\"capacity_version\":3,\"free_bytes\":\(bytes)}"
+            }
+            try Data([row(-1, 1), "bad", row(0, 2), row(1, 3)].joined(separator: "\n").utf8).write(to: url)
+            let store = RetainedLogs(root: root)
+            XCTAssertEqual(try store.recentSamples(from: url, cutoff: now, physicalMemory: 10).map(\.diskFreeBytes), [2, 3])
+        }
+    }
+
     func testAgeBoundaryAndRestart() throws {
         try fixture { root in
             let url = root.appendingPathComponent("storage-snapshots.json")
@@ -228,7 +386,7 @@ final class LogRetentionTests: XCTestCase {
             let url = root.appendingPathComponent("storage-snapshots.json")
             try write([Entry(timestamp: now, value: "existing")], url)
             let before = try Data(contentsOf: url)
-            let store = RetainedLogs(root: root, atomicWrite: { _, _ in throw CocoaError(.fileWriteUnknown) })
+            let store = RetainedLogs(root: root, publishLines: { _, _ in throw CocoaError(.fileWriteUnknown) })
             XCTAssertThrowsError(try store.append([Entry(timestamp: now, value: "new")], to: url, now: now))
             XCTAssertEqual(try Data(contentsOf: url), before)
         }
@@ -255,9 +413,11 @@ final class LogRetentionTests: XCTestCase {
         try fixture { root in
             let older = root.appendingPathComponent("storage-hourly-snapshots.json")
             let newer = root.appendingPathComponent("capacity-trend-events.json")
-            try write([Entry(timestamp: now.addingTimeInterval(-200), value: String(repeating: "x", count: 180)), Entry(timestamp: now.addingTimeInterval(-100), value: "keep")], older)
+            let initial = RetainedLogs(root: root)
+            try initial.append([Entry(timestamp: now.addingTimeInterval(-200), value: String(repeating: "x", count: 180)),
+                                Entry(timestamp: now.addingTimeInterval(-100), value: "keep")], to: older, now: now)
             try write([Entry(timestamp: now, value: "recent")], newer)
-            let bytes = try [older, newer].reduce(0) { try $0 + Data(contentsOf: $1).count }
+            let bytes = initial.status.bytes + (try Data(contentsOf: newer).count)
             let store = RetainedLogs(root: root, byteLimit: (bytes + 320) * 2)
             try store.append([Entry(timestamp: now, value: "addition")], to: newer, now: now)
             XCTAssertEqual(try store.load(Entry.self, from: older).map(\.value), ["keep"])

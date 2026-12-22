@@ -1221,15 +1221,9 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
     }
 
     private func loadRecentSamples() -> [UsageSample] {
-        guard let text = try? retainedLogs.readText(from: sampleLogURL()) else { return [] }
-        let iso = ISO8601DateFormatter()
         let cutoff = Date().addingTimeInterval(-GraphRange.sevenDays.duration)
-        return text.split(separator: "\n").suffix(80_640).compactMap { line in
-            guard let sample = RetainedLogs.capacitySample(from: Data(line.utf8), dateParser: iso,
-                                                           physicalMemory: ProcessInfo.processInfo.physicalMemory),
-                  sample.timestamp >= cutoff else { return nil }
-            return sample
-        }
+        return (try? retainedLogs.recentSamples(from: sampleLogURL(), cutoff: cutoff,
+                                                physicalMemory: ProcessInfo.processInfo.physicalMemory)) ?? []
     }
 
     private func readDiskUsage() -> DiskUsage? {
@@ -1454,16 +1448,13 @@ private final class StorageMonitor: NSObject, NSApplicationDelegate, NSWindowDel
                 includeMusicCaches: UserDefaults.standard.bool(forKey: Self.includeMusicCachesKey)
             )
             do {
-                try self.retainedLogs.append([snapshot], to: self.snapshotLogURL())
-                let hourly = try self.retainedLogs.load(StorageSnapshot.self, from: self.hourlySnapshotLogURL())
-                if hourly.last.map({ snapshot.timestamp.timeIntervalSince($0.timestamp) >= 3600 }) ?? true {
-                    try self.retainedLogs.append([snapshot], to: self.hourlySnapshotLogURL())
-                }
+                try self.retainedLogs.appendDiagnosticSnapshot(snapshot, to: self.snapshotLogURL(),
+                                                               hourly: self.hourlySnapshotLogURL())
                 self.reportLogIssue(.regions)
-                DispatchQueue.main.async { self.latestStorageSnapshot = snapshot }
             } catch {
                 self.reportLogIssue(.regions, error: error)
             }
+            DispatchQueue.main.async { self.latestStorageSnapshot = snapshot }
         }
     }
 
